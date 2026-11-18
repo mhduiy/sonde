@@ -2,14 +2,15 @@
 name = "sondecore"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.81"
 description = "Sonde D-Bus engine: monitor, introspect, inspect, call"
 
 [lib]
 crate-type = ["staticlib"]
 
 [dependencies]
-zbus = { version = "5.19", features = ["blocking-api"] }
-zvariant = "5.15"
+zbus = { version = "5.12", features = ["blocking-api"] }
+zvariant = "5.8"
 serde_json = "1"
 
 [profile.release]

@@ -58,15 +58,19 @@
 
 ## 构建与运行
 
-依赖：Qt 6.8（含 QuickControls2）、Rust 工具链、cmake + ninja。DTK6 可选——找到 `dtk6gui`
+依赖：Qt 6.8（含 QuickControls2）、Cargo 和 Rust 1.81 或更高版本、cmake + ninja。DTK6 可选——找到 `dtk6gui`
 就用 DTK 原生样式，没装也能构建（回退 Qt 默认样式）。
 
 ```bash
-./build.sh          # 1. cargo 编 Rust 解码核心  2. cmake + ninja 编 Qt 前端
+./build.sh          # cmake + ninja 编译 Rust 核心和 Qt 前端
 ./build/sonde
 ```
 
 QML 从源码目录加载（`SONDE_QML_DIR`），改完即生效，不用重编。
+
+构建使用 `rustcore/Cargo.lock` 中的固定版本。更新 Rust 依赖时，用 Cargo 1.84 或更高版本
+在 `rustcore/` 下运行 `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update`，
+并用 Cargo 和 Rust 1.81 验证更新后的锁文件。
 
 ### Debian 打包
 

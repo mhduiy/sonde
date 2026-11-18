@@ -16,10 +16,10 @@ set(SONDE_RUST_LIB "${CMAKE_SOURCE_DIR}/rustcore/target/release/libsondecore.a")
 
 # 系统里没有打包 Corrosion，所以直接用自定义 target 调 cargo。
 add_custom_target(sonde_rust ALL
-    COMMAND cargo build --release
+    COMMAND cargo build --release --locked
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/rustcore"
     BYPRODUCTS "${SONDE_RUST_LIB}"
-    COMMENT "cargo build --release (sondecore)"
+    COMMENT "cargo build --release --locked (sondecore)"
     VERBATIM)
 
 set(SONDE_UI_SOURCES
