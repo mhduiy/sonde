@@ -31,133 +31,103 @@ QVariantMap strNode(const QString &s)
                         { QStringLiteral("items"), QVariantList{} } };
 }
 
-/// 解析内省 XML（树形解析）。
-QVariantMap parseIntrospection(const QString &xml)
+QVariantMap readMember(QXmlStreamReader &xml, const QString &kind)
 {
-    QVariantList interfaces;
-    QVariantList childNodes;
-
-    QString ifaceName;
-    QVariantList methods;
-    QVariantList sigList; // 不能叫 signals —— 那是 Qt 的宏
-    QVariantList props;
-    QVariantMap curMember;
-    QVariantList curArgs;
-
-    auto flushMember = [&]() {
-        if (curMember.isEmpty())
-            return;
-        QString inSig;
-        QString outSig;
-        for (const QVariant &av : curArgs) {
-            const QVariantMap am = av.toMap();
-            if (am.value(QStringLiteral("direction")).toString() == QLatin1String("out"))
-                outSig += am.value(QStringLiteral("type")).toString();
-            else
-                inSig += am.value(QStringLiteral("type")).toString();
-        }
-        curMember[QStringLiteral("args")] = curArgs;
-        curMember[QStringLiteral("inSig")] = inSig;
-        curMember[QStringLiteral("outSig")] = outSig;
-        if (curMember.value(QStringLiteral("kind")).toString() == QLatin1String("method"))
-            methods.append(curMember);
-        else
-            sigList.append(curMember);
-        curMember.clear();
-        curArgs.clear();
-    };
-
-    QXmlStreamReader r(xml);
-    // depth：-1 表示还没进入任何元素；0 是根 <node>。
-    // 只认根节点的直接子元素，避免把嵌套 subtree 拍平。
-    int depth = -1;
-    while (!r.atEnd()) {
-        r.readNext();
-
-        if (r.isEndElement()) {
-            const QString en = r.name().toString();
-            --depth;
-            if (en == QLatin1String("method") || en == QLatin1String("signal"))
-                flushMember();
-            else if (en == QLatin1String("interface")) {
-                interfaces.append(QVariantMap{
-                    { QStringLiteral("kind"), QStringLiteral("interface") },
-                    { QStringLiteral("name"), ifaceName },
-                    { QStringLiteral("methods"), methods },
-                    { QStringLiteral("signals"), sigList },
-                    { QStringLiteral("properties"), props },
-                });
-                ifaceName.clear();
-                methods.clear();
-                sigList.clear();
-                props.clear();
-            }
-            continue;
-        }
-        if (!r.isStartElement())
-            continue;
-
-        ++depth;
-        if (depth == 0)
-            continue; // 根 <node> 自身
-
-        const QString n = r.name().toString();
-        if (depth == 1) {
-            if (n == QLatin1String("node")) {
-                // 注意：有些实现（例如 UOS 的 dbus-daemon）会在这里给出
-                // 完整相对路径 "org/freedesktop/DBus" 而不是单段名，
-                // 由 ObjectTree 负责拆成中间层级。
-                const QString nm = r.attributes().value(QStringLiteral("name")).toString();
-                if (!nm.isEmpty())
-                    childNodes.append(QVariantMap{
-                        { QStringLiteral("kind"), QStringLiteral("node") },
-                        { QStringLiteral("name"), nm } });
-            } else if (n == QLatin1String("interface")) {
-                ifaceName = r.attributes().value(QStringLiteral("name")).toString();
-            }
-        } else if (depth == 2) {
-            if (n == QLatin1String("method")) {
-                curMember = QVariantMap{
-                    { QStringLiteral("kind"), QStringLiteral("method") },
-                    { QStringLiteral("name"),
-                      r.attributes().value(QStringLiteral("name")).toString() } };
-            } else if (n == QLatin1String("signal")) {
-                curMember = QVariantMap{
-                    { QStringLiteral("kind"), QStringLiteral("signal") },
-                    { QStringLiteral("name"),
-                      r.attributes().value(QStringLiteral("name")).toString() } };
-            } else if (n == QLatin1String("property")) {
-                props.append(QVariantMap{
-                    { QStringLiteral("kind"), QStringLiteral("property") },
-                    { QStringLiteral("name"),
-                      r.attributes().value(QStringLiteral("name")).toString() },
-                    { QStringLiteral("type"),
-                      r.attributes().value(QStringLiteral("type")).toString() },
-                    { QStringLiteral("access"),
-                      r.attributes().value(QStringLiteral("access")).toString() },
-                });
-            }
-        } else if (depth == 3 && n == QLatin1String("arg")) {
-            curArgs.append(QVariantMap{
-                { QStringLiteral("name"),
-                  r.attributes().value(QStringLiteral("name")).toString() },
-                { QStringLiteral("type"),
-                  r.attributes().value(QStringLiteral("type")).toString() },
-                { QStringLiteral("direction"),
-                  r.attributes().value(QStringLiteral("direction")).toString() },
-            });
-        }
+    const auto attrs = xml.attributes();
+    QVariantMap member{{QStringLiteral("name"), attrs.value(QStringLiteral("name")).toString()}};
+    if (kind == QLatin1String("property")) {
+        member[QStringLiteral("type")] = attrs.value(QStringLiteral("type")).toString();
+        member[QStringLiteral("access")] = attrs.value(QStringLiteral("access")).toString();
+        xml.skipCurrentElement();
+        return member;
     }
 
-    QVariantList items = interfaces;
-    items += childNodes;
+    QVariantList args;
+    QString inSig;
+    QString outSig;
+    while (xml.readNextStartElement()) {
+        if (xml.name() == QLatin1String("arg")) {
+            const auto arg = xml.attributes();
+            const QString type = arg.value(QStringLiteral("type")).toString();
+            const QString direction = arg.value(QStringLiteral("direction")).toString();
+            (direction == QLatin1String("out") ? outSig : inSig) += type;
+            args.append(QVariantMap{
+                {QStringLiteral("name"), arg.value(QStringLiteral("name")).toString()},
+                {QStringLiteral("type"), type}, {QStringLiteral("direction"), direction},
+            });
+        }
+        xml.skipCurrentElement();
+    }
+    member[QStringLiteral("args")] = args;
+    member[QStringLiteral("inSig")] = inSig;
+    member[QStringLiteral("outSig")] = outSig;
+    return member;
+}
 
-    QVariantMap out;
-    out[QStringLiteral("ok")] = !items.isEmpty();
-    out[QStringLiteral("items")] = items;
-    if (items.isEmpty() && r.hasError())
-        out[QStringLiteral("error")] = r.errorString();
-    return out;
+QVariantMap readInterface(QXmlStreamReader &xml)
+{
+    const QString name = xml.attributes().value(QStringLiteral("name")).toString();
+    QVariantList methods;
+    QVariantList signalList;
+    QVariantList properties;
+    QVariantMap annotations;
+    while (xml.readNextStartElement()) {
+        const QString kind = xml.name().toString();
+        if (kind == QLatin1String("method"))
+            methods.append(readMember(xml, kind));
+        else if (kind == QLatin1String("signal"))
+            signalList.append(readMember(xml, kind));
+        else if (kind == QLatin1String("property"))
+            properties.append(readMember(xml, kind));
+        else if (kind == QLatin1String("annotation")) {
+            const auto attrs = xml.attributes();
+            annotations.insert(attrs.value(QStringLiteral("name")).toString(),
+                               attrs.value(QStringLiteral("value")).toString());
+            xml.skipCurrentElement();
+        } else {
+            xml.skipCurrentElement();
+        }
+    }
+    return {{QStringLiteral("kind"), QStringLiteral("interface")},
+            {QStringLiteral("name"), name}, {QStringLiteral("methods"), methods},
+            {QStringLiteral("signals"), signalList}, {QStringLiteral("properties"), properties},
+            {QStringLiteral("annotations"), annotations}};
+}
+
+QVariantList readNode(QXmlStreamReader &xml, int depth = 0)
+{
+    QVariantList items;
+    while (xml.readNextStartElement()) {
+        if (xml.name() == QLatin1String("interface")) {
+            items.append(readInterface(xml));
+        } else if (xml.name() == QLatin1String("node")) {
+            const QString name = xml.attributes().value(QStringLiteral("name")).toString();
+            if (depth >= 128) {
+                xml.raiseError(QStringLiteral("内省 XML 的对象嵌套过深"));
+                break;
+            }
+            items.append(QVariantMap{
+                {QStringLiteral("kind"), QStringLiteral("node")},
+                {QStringLiteral("name"), name}, {QStringLiteral("items"), readNode(xml, depth + 1)},
+            });
+        } else {
+            xml.skipCurrentElement();
+        }
+    }
+    return items;
+}
+
+QVariantMap parseIntrospection(const QString &text)
+{
+    QXmlStreamReader xml(text);
+    if (!xml.readNextStartElement() || xml.name() != QLatin1String("node"))
+        return {{QStringLiteral("error"), QStringLiteral("内省 XML 缺少根对象")}};
+    QVariantList items = readNode(xml);
+    while (!xml.atEnd())
+        xml.readNext();
+    if (xml.hasError())
+        return {{QStringLiteral("error"), xml.errorString()}};
+    return {{QStringLiteral("items"), items}};
 }
 
 /// 递归展开一个节点，产出 (depth, label, display) 三元组的扁平行。
@@ -390,6 +360,17 @@ extern "C" void sondeReplyTrampoline(void *ctx, const char *json)
         return;
     QMetaObject::invokeMethod(
         b, [b, id, payload] { b->finishCall(id, payload); }, Qt::QueuedConnection);
+}
+
+extern "C" void sondeInspectTrampoline(void *ctx, const char *json)
+{
+    auto *c = static_cast<CallCtx *>(ctx);
+    Bridge *b = c->bridge;
+    const quint64 id = c->id;
+    const QByteArray payload(json);
+    delete c;
+    QMetaObject::invokeMethod(
+        b, [b, id, payload] { b->finishInspection(id, payload); }, Qt::QueuedConnection);
 }
 
 // ---------------------------------------------------------------------- Bridge
@@ -685,24 +666,23 @@ QStringList Bridge::listNames(const QString &bus)
     return out;
 }
 
-QVariantMap Bridge::introspectTree(const QString &bus, const QString &dest, const QString &path)
+quint64 Bridge::inspect(const QString &bus, const QString &dest, const QString &path)
 {
-    if (!m_core)
-        return { { QStringLiteral("ok"), false },
-                 { QStringLiteral("error"), QStringLiteral("核心未初始化") } };
-
     const QByteArray b = utf8(bus);
     const QByteArray d = utf8(dest);
     const QByteArray p = utf8(path);
-    const QString xml = takeRust(sonde_introspect(m_core, b.constData(), d.constData(), p.constData()));
+    const quint64 id = m_nextCallId++;
+    sonde_inspect(m_core, b.constData(), d.constData(), path.isEmpty() ? nullptr : p.constData(),
+                  &sondeInspectTrampoline, new CallCtx{this, id});
+    return id;
+}
 
-    if (xml.startsWith(QLatin1String("<!--"))) {
-        QVariantMap e;
-        e[QStringLiteral("ok")] = false;
-        e[QStringLiteral("error")] = xml.mid(4, xml.size() - 7).trimmed();
-        return e;
-    }
-    return parseIntrospection(xml);
+void Bridge::finishInspection(quint64 id, const QByteArray &payload)
+{
+    const QJsonObject result = QJsonDocument::fromJson(payload).object();
+    const auto xml = result.value(QStringLiteral("xml"));
+    emit inspectionFinished(id, xml.isString() ? parseIntrospection(xml.toString())
+                                               : result.toVariantMap());
 }
 
 QVariantList Bridge::typeTree(const QString &sig)

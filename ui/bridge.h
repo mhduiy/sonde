@@ -24,7 +24,8 @@ void sonde_string_free(char *);
 char *sonde_version();
 char *sonde_type_tree(const char *sig);
 char *sonde_list_names(SondeCore *, const char *bus);
-char *sonde_introspect(SondeCore *, const char *bus, const char *dest, const char *path);
+void sonde_inspect(SondeCore *, const char *bus, const char *dest, const char *path,
+                   SondeReplyCb cb, void *ctx);
 void sonde_call(SondeCore *, const char *bus, const char *dest, const char *path,
                 const char *iface, const char *member, const char *argsSig,
                 const char *argsJson, SondeReplyCb cb, void *ctx);
@@ -65,8 +66,7 @@ public:
 
     Q_INVOKABLE QString version() const;
     Q_INVOKABLE QStringList listNames(const QString &bus);
-    Q_INVOKABLE QVariantMap introspectTree(const QString &bus, const QString &dest,
-                                           const QString &path);
+    quint64 inspect(const QString &bus, const QString &dest, const QString &path = {});
     Q_INVOKABLE QVariantList typeTree(const QString &sig);
     Q_INVOKABLE QVariantList flattenNodes(const QVariantList &nodes) const;
 
@@ -103,6 +103,7 @@ public:
 public slots:
     void handleBatch(const QByteArray &payload);
     void finishCall(quint64 id, const QByteArray &payload);
+    void finishInspection(quint64 id, const QByteArray &payload);
 
 signals:
     void monitoringChanged();
@@ -110,6 +111,7 @@ signals:
     void pendingChanged();
     void totalChanged();
     void callFinished(quint64 id, const QVariantMap &result);
+    void inspectionFinished(quint64 id, const QVariantMap &result);
     void propertyRead(quint64 id, const QVariantMap &node, const QString &iface,
                       const QString &name, const QString &error);
     void propertyWritten(quint64 id, bool ok, const QString &error);

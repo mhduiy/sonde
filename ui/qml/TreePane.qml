@@ -30,7 +30,7 @@ Rectangle {
         var rows = tree.rows
         for (var i = 0; i < rows.length; ++i) {
             if (rows[i].id === tree.focusId) {
-                list.positionViewAtIndex(i, ListView.BeginVisible)
+                list.positionViewAtIndex(i, ListView.Contain)
                 return
             }
         }
@@ -38,6 +38,10 @@ Rectangle {
 
     Connections {
         target: tree
+        function onServiceChanged() {
+            root.selectedId = ""
+            root.lastFocus = ""
+        }
         function onRowsChanged() {
             if (tree.focusId !== "" && tree.focusId !== root.lastFocus) {
                 root.lastFocus = tree.focusId
@@ -159,8 +163,10 @@ Rectangle {
                 horizontalAlignment: Text.AlignHCenter
                 text: tree.service === ""
                       ? "从左侧选一个服务\n\nSonde 会把它的对象路径、接口、方法、信号、属性层层展开"
-                      : (tree.error !== "" ? ("⚠   " + tree.error)
-                                           : "这个服务没有提供内省信息")
+                      : (!tree.ready ? "正在发现对象路径…"
+                                     : (tree.error !== "" ? "⚠   " + tree.error
+                                                          : (tree.filter !== "" ? "没有匹配的对象或接口"
+                                                                                : "这个服务没有提供可展示的对象")))
                 color: tree.error !== "" ? theme.error : theme.textFaint
                 wrapMode: Text.WordWrap
                 font.pixelSize: 13
@@ -239,6 +245,7 @@ Rectangle {
                     id: rowContent
                     spacing: 6
 
+                    readonly property string signature: root.sigPlain(row.modelData)
                     // 量名称宽度（非 Item，Row 会忽略）
                     TextMetrics {
                         id: nameMetrics
@@ -272,7 +279,7 @@ Rectangle {
                         }
                         MouseArea {
                             anchors.fill: parent
-                            enabled: row.modelData.kind !== "arg"
+                            enabled: row.modelData.hasChildren
                             onClicked: tree.toggle(row.modelData.id)
                         }
                     }
@@ -295,11 +302,10 @@ Rectangle {
                         }
                     }
 
-                    // 名称：最多占一半，先省略它还是签名由宽度决定
                     Label {
                         id: nameLabel
-                        width: Math.max(36, Math.min(nameMetrics.advanceWidth + 2,
-                                                     rowContent.avail * 0.55))
+                        width: Math.max(0, Math.min(nameMetrics.advanceWidth + 2,
+                                                   rowContent.avail * (rowContent.signature ? 0.55 : 1)))
                         height: row.height
                         verticalAlignment: Text.AlignVCenter
                         text: row.modelData.name
@@ -315,7 +321,7 @@ Rectangle {
                                            - rowContent.spacing)
                         height: row.height
                         verticalAlignment: Text.AlignVCenter
-                        text: root.sigPlain(row.modelData)
+                        text: rowContent.signature
                         color: theme.accent
                         elide: Text.ElideRight
                         font.family: "monospace"
@@ -336,18 +342,29 @@ Rectangle {
     D.Menu {
         id: treeMenu
         D.MenuItem {
-            text: "定位到本服务的对象"
+            text: "查看服务详情"
             enabled: tree.service !== ""
-            onTriggered: tree.locateService()
+            onTriggered: {
+                root.selectedId = ""
+                root.nodeSelected(null)
+            }
+        }
+        D.MenuItem {
+            text: "定位到本服务的对象"
+            enabled: tree.ready && tree.focusId !== ""
+            onTriggered: {
+                tree.locateService()
+                Qt.callLater(root.scrollToFocus)
+            }
         }
         D.MenuItem {
             text: "全部展开"
-            enabled: tree.service !== ""
+            enabled: tree.ready && tree.rows.length > 0
             onTriggered: tree.expandAll()
         }
         D.MenuItem {
             text: "全部折叠"
-            enabled: tree.service !== ""
+            enabled: tree.ready && tree.rows.length > 0
             onTriggered: tree.collapseAll()
         }
         D.MenuSeparator {}

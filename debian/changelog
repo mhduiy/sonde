@@ -1,3 +1,10 @@
+sonde (0.2.1) unstable; urgency=medium
+
+  * Keep the object tree stable when reselecting a service.
+  * Discover child objects and show process and connection details.
+
+ -- zhangkun <zhangkun2@uniontech.com>  Mon, 30 Nov 2026 13:25:12 +0800
+
 sonde (0.2.0) unstable; urgency=medium
 
   * Initial Debian packaging.

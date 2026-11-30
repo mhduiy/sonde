@@ -22,6 +22,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value as J};
 use zbus::blocking::{Connection, MessageIterator};
+use zbus::blocking::{connection::Builder, fdo::DBusProxy, Proxy};
+use zbus::names::BusName;
 
 /// 批量消息回调：`ctx` 由调用方透传，`json` 是消息数组，`count` 是消息条数。
 pub type BatchCb = extern "C" fn(*mut c_void, *const c_char, u32);
@@ -39,11 +41,12 @@ enum Cmd {
         bus: String,
         reply: Sender<Result<String, String>>,
     },
-    Introspect {
+    Inspect {
         bus: String,
         dest: String,
-        path: String,
-        reply: Sender<Result<String, String>>,
+        path: Option<String>,
+        cb: ReplyCb,
+        ctx: Ctx,
     },
     Call {
         bus: String,
@@ -176,27 +179,12 @@ fn get_conn<'a>(
 }
 
 fn list_names(c: &Connection) -> Result<String, String> {
-    let m = c
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "ListNames",
-            &(),
-        )
-        .map_err(|e| e.to_string())?;
-    let body = m.body();
-    let st: zvariant::Structure = body.deserialize().map_err(|e| e.to_string())?;
-    let mut names: Vec<String> = Vec::new();
-    if let Some(zvariant::Value::Array(a)) = st.fields().first() {
-        for v in a.inner() {
-            if let zvariant::Value::Str(s) = v {
-                names.push(s.to_string());
-            }
-        }
-    }
-    names.sort();
-    Ok(serde_json::to_string(&names).unwrap_or_else(|_| "[]".into()))
+    let proxy = DBusProxy::new(c).map_err(|e| e.to_string())?;
+    let mut names = proxy.list_names().map_err(|e| e.to_string())?;
+    names.extend(proxy.list_activatable_names().unwrap_or_default());
+    names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    names.dedup();
+    serde_json::to_string(&names).map_err(|e| e.to_string())
 }
 
 /// 把公共名解析成唯一名。信号的 sender 是唯一名（:1.x），
@@ -221,6 +209,103 @@ fn name_owner(c: &Connection, name: &str) -> Result<String, String> {
         Some(zvariant::Value::Str(s)) => Ok(json!({ "owner": s.to_string() }).to_string()),
         _ => Ok("{}".to_string()),
     }
+}
+
+const BUS_NAME: &str = "org.freedesktop.DBus";
+
+fn inspection_address(bus: &str) -> zbus::Result<zbus::Address> {
+    if bus == "system" {
+        zbus::Address::system()
+    } else {
+        zbus::Address::session()
+    }
+}
+
+fn service_info(c: &Connection, bus: &str, dest: &str) -> Result<String, String> {
+    let proxy = DBusProxy::new(c).map_err(|e| e.to_string())?;
+    let name = BusName::try_from(dest).map_err(|e| e.to_string())?;
+    let address = inspection_address(bus).ok();
+    let activatable = proxy.list_activatable_names().ok().map(|names| {
+        names.iter().any(|name| name.as_str() == dest)
+    });
+    let mut info = json!({
+        "address": address.as_ref().map(ToString::to_string),
+        "activatable": activatable,
+    });
+    let owner = match proxy.get_name_owner(name) {
+        Ok(owner) => owner,
+        Err(zbus::fdo::Error::NameHasNoOwner(_)) => {
+            info["error"] = json!("该服务当前没有运行");
+            return Ok(info.to_string());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let owner = owner.as_str();
+    info["owner"] = json!(owner);
+    let name = BusName::try_from(owner).map_err(|e| e.to_string())?;
+    let credentials = proxy.get_connection_credentials(name.clone()).ok();
+    let pid = credentials
+        .as_ref()
+        .and_then(|c| c.process_id())
+        .or_else(|| proxy.get_connection_unix_process_id(name.clone()).ok());
+    let uid = credentials
+        .as_ref()
+        .and_then(|c| c.unix_user_id())
+        .or_else(|| proxy.get_connection_unix_user(name).ok());
+    info["pid"] = json!(pid);
+    info["uid"] = json!(uid);
+
+    if matches!(
+        address.as_ref().map(|a| a.transport()),
+        Some(zbus::address::Transport::Unix(_))
+    ) {
+        if let Some(pid) = pid.filter(|pid| *pid > 0) {
+            let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+            let exe = std::fs::read_link(proc.join("exe")).ok();
+            let process = exe
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .or_else(|| std::fs::read_to_string(proc.join("comm")).ok())
+                .map(|name| name.trim_end().to_owned());
+            let command = std::fs::read(proc.join("cmdline")).ok().map(|mut args| {
+                if args.last() == Some(&0) {
+                    args.pop();
+                }
+                for byte in &mut args {
+                    if *byte == 0 {
+                        *byte = b' ';
+                    }
+                }
+                String::from_utf8_lossy(&args).into_owned()
+            });
+            info["process"] = json!(process);
+            info["executable"] = json!(exe.as_ref().map(|path| path.to_string_lossy()));
+            info["command"] = json!(command);
+        }
+    }
+
+    let stats = Proxy::new(
+        c, BUS_NAME, "/org/freedesktop/DBus", "org.freedesktop.DBus.Debug.Stats",
+    ).map_err(|e| e.to_string())?;
+    let counters: zbus::Result<HashMap<String, zvariant::OwnedValue>> = if dest == BUS_NAME {
+        stats.call("GetStats", &())
+    } else {
+        stats.call("GetConnectionStats", &(owner,))
+    };
+    if let Ok(counters) = counters {
+        info["statistics"] = json!(counters.into_iter()
+            .map(|(key, value)| (key, value.to_string()))
+            .collect::<HashMap<_, _>>());
+    }
+    if let Ok(mut by_owner) =
+        stats.call::<_, _, HashMap<String, Vec<String>>>("GetAllMatchRules", &())
+    {
+        let mut rules = by_owner.remove(owner).unwrap_or_default();
+        rules.sort_unstable();
+        info["matchRules"] = json!(rules);
+    }
+    Ok(info.to_string())
 }
 
 fn introspect(c: &Connection, dest: &str, path: &str) -> Result<String, String> {
@@ -294,6 +379,7 @@ fn do_call(
 
 fn worker(rx: mpsc::Receiver<Cmd>) {
     let mut conns: HashMap<String, Connection> = HashMap::new();
+    let mut inspectors: HashMap<String, Connection> = HashMap::new();
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -304,16 +390,26 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
                 };
                 let _ = reply.send(r);
             }
-            Cmd::Introspect {
-                bus,
-                dest,
-                path,
-                reply,
-            } => {                let r = match get_conn(&mut conns, &bus) {
-                    Ok(c) => introspect(c, &dest, &path),
-                    Err(e) => Err(e),
+            Cmd::Inspect { bus, dest, path, cb, ctx } => {
+                let inspect = || -> Result<String, String> {
+                    if !inspectors.contains_key(&bus) {
+                        let connection = inspection_address(&bus)
+                            .and_then(Builder::address)
+                            .and_then(|builder| builder.method_timeout(Duration::from_secs(5)).build())
+                            .map_err(|e| e.to_string())?;
+                        inspectors.insert(bus.clone(), connection);
+                    }
+                    let c = &inspectors[&bus];
+                    if let Some(path) = path {
+                        introspect(c, &dest, &path).map(|xml| json!({"xml": xml}).to_string())
+                    } else {
+                        service_info(c, &bus, &dest)
+                    }
                 };
-                let _ = reply.send(r);
+                let out = inspect().unwrap_or_else(|e| err_json(&e));
+                if let Ok(out) = CString::new(out) {
+                    let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx.0, out.as_ptr())));
+                }
             }
             Cmd::NameOwner { bus, name, reply } => {
                 let r = match get_conn(&mut conns, &bus) {
@@ -515,39 +611,27 @@ pub extern "C" fn sonde_name_owner(
     })
 }
 
-/// 内省某个对象，返回**原始内省 XML**（由 Qt 侧解析成树）。
 #[no_mangle]
-pub extern "C" fn sonde_introspect(
+pub extern "C" fn sonde_inspect(
     core: *mut SondeCore,
     bus: *const c_char,
     dest: *const c_char,
     path: *const c_char,
-) -> *mut c_char {
-    guard(move || {
-        if core.is_null() {
-            return String::new();
+    cb: ReplyCb,
+    ctx: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let cmd = Cmd::Inspect {
+            bus: unsafe { cstr(bus) },
+            dest: unsafe { cstr(dest) },
+            path: (!path.is_null()).then(|| unsafe { cstr(path) }),
+            cb,
+            ctx: Ctx(ctx),
+        };
+        if core.is_null() || unsafe { (*core).tx.send(cmd) }.is_err() {
+            cb(ctx, c"{\"error\":\"D-Bus 核心不可用\"}".as_ptr());
         }
-        let core = unsafe { &*core };
-        let (bus, dest, path) = unsafe { (cstr(bus), cstr(dest), cstr(path)) };
-        let (tx, rx) = mpsc::channel();
-        if core
-            .tx
-            .send(Cmd::Introspect {
-                bus,
-                dest,
-                path,
-                reply: tx,
-            })
-            .is_err()
-        {
-            return String::new();
-        }
-        match rx.recv_timeout(Duration::from_secs(15)) {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => format!("<!-- {e} -->"),
-            Err(_) => "<!-- 内省超时 -->".to_string(),
-        }
-    })
+    }));
 }
 
 /// 发起一次方法调用。结果通过 `cb` 异步回传。

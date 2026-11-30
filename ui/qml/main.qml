@@ -47,45 +47,62 @@ D.ApplicationWindow {
             bridge.startMonitor(root.busName)
             // 自检：过滤条件落在过滤框里，等价于以前的"加入监听列表"
             msgFilter.addQuery("svc:org.freedesktop.DBus")
+        }
+    }
 
-            function pickNode() {
-                var rows = tree.rows
-                var want = (typeof demoMethod !== "undefined") ? demoMethod : ""
-                var firstMethod = null
-                for (var j = 0; j < rows.length; ++j) {
-                    if (want !== "" && rows[j].name === want)
-                        return rows[j]
-                    if (rows[j].kind !== "method")
-                        continue
-                    if (firstMethod === null)
-                        firstMethod = rows[j]
-                    if (want === "" && rows[j].inSig === "s")
-                        return rows[j]
-                }
-                return firstMethod
-            }
+    property bool demoRan: false
 
-            var picked = pickNode()
-            if (picked === null) {
-                var rows0 = tree.rows
-                for (var i = 0; i < rows0.length; ++i) {
-                    if (rows0[i].kind === "interface" && !rows0[i].expanded) {
-                        tree.toggle(rows0[i].id)
-                        break
-                    }
-                }
-                picked = pickNode()
+    Connections {
+        target: tree
+        function onServiceChanged() { root.selectedNode = null }
+        function onRowsChanged() {
+            if (typeof demoMode !== "undefined" && demoMode && tree.ready && tree.service !== "")
+                root.runDemo()
+        }
+    }
+
+    function runDemo() {
+        if (root.demoRan || tree.service === "" || !tree.ready)
+            return
+        root.demoRan = true
+
+        function pickNode() {
+            var rows = tree.rows
+            var want = (typeof demoMethod !== "undefined") ? demoMethod : ""
+            var firstMethod = null
+            for (var j = 0; j < rows.length; ++j) {
+                if (want !== "" && rows[j].name === want)
+                    return rows[j]
+                if (rows[j].kind !== "method")
+                    continue
+                if (firstMethod === null)
+                    firstMethod = rows[j]
+                if (want === "" && rows[j].inSig === "s")
+                    return rows[j]
             }
-            if (picked !== null) {
-                root.selectedNode = picked
-                treePane.selectedId = picked.id
-                var seed = (typeof demoSeed !== "undefined" && demoSeed !== "")
-                           ? demoSeed : "org.freedesktop.DBus"
-                if (picked.kind === "property") {
-                    Qt.callLater(function () { detailPane.readProperty(picked) })
-                } else if (picked.kind === "method") {
-                    Qt.callLater(function () { detailPane.demoRun(seed) })
+            return firstMethod
+        }
+
+        var picked = pickNode()
+        if (picked === null) {
+            var rows0 = tree.rows
+            for (var i = 0; i < rows0.length; ++i) {
+                if (rows0[i].kind === "interface" && !rows0[i].expanded) {
+                    tree.toggle(rows0[i].id)
+                    break
                 }
+            }
+            picked = pickNode()
+        }
+        if (picked !== null) {
+            root.selectedNode = picked
+            treePane.selectedId = picked.id
+            var seed = (typeof demoSeed !== "undefined" && demoSeed !== "")
+                       ? demoSeed : "org.freedesktop.DBus"
+            if (picked.kind === "property") {
+                Qt.callLater(function () { detailPane.readProperty(picked) })
+            } else if (picked.kind === "method") {
+                Qt.callLater(function () { detailPane.demoRun(seed) })
             }
         }
     }
@@ -218,10 +235,7 @@ D.ApplicationWindow {
                 SplitView.preferredWidth: 276
                 SplitView.minimumWidth: 100
                 bus: root.busName
-                onServiceActivated: (dest) => {
-                    tree.setService(root.busName, dest)
-                    root.selectedNode = null
-                }
+                onServiceActivated: (dest) => tree.setService(root.busName, dest)
             }
 
             TreePane {
@@ -249,7 +263,6 @@ D.ApplicationWindow {
             onServiceJumpRequested: (name) => {
                 if (name === "")
                     return
-                root.selectedNode = null
                 tree.setService(root.busName, name)
             }
         }

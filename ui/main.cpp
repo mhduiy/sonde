@@ -50,7 +50,7 @@ int main(int argc, char *argv[])
     app.setApplicationName(QStringLiteral("sonde"));
     app.setApplicationDisplayName(QStringLiteral("Sonde"));
     app.setOrganizationName(QStringLiteral("Sonde"));
-    app.setApplicationVersion(QStringLiteral("0.2.0"));
+    app.setApplicationVersion(QStringLiteral("0.2.1"));
 
     QQuickStyle::setStyle(QStringLiteral("Fusion"));
 

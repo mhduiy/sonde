@@ -2,10 +2,11 @@
 
 #include "bridge.h"
 
+#include <algorithm>
+
 namespace {
 
 constexpr int kExpandAllCap = 4000;   // 全展开的节点上限，防止被巨型服务拖死
-constexpr int kAutoExpandDepth = 4;   // 单链自动展开的最大深度
 
 QString nodeId(const QString &path)
 {
@@ -21,10 +22,6 @@ QString memberId(const QString &path, const QString &iface, const QString &kind,
     return QStringLiteral("m:") + path + QLatin1Char('|') + iface + QLatin1Char('|')
            + kind + QLatin1Char('|') + member;
 }
-QString argId(const QString &memberNodeId, int index)
-{
-    return memberNodeId + QStringLiteral("|a:") + QString::number(index);
-}
 
 } // namespace
 
@@ -32,6 +29,7 @@ ObjectTree::ObjectTree(Bridge *bridge, QObject *parent)
     : QObject(parent)
     , m_bridge(bridge)
 {
+    connect(bridge, &Bridge::inspectionFinished, this, &ObjectTree::inspectionFinished);
 }
 
 QString ObjectTree::joinPath(const QString &base, const QString &child)
@@ -76,92 +74,22 @@ bool ObjectTree::visible(const Node *n) const
     return true;
 }
 
-void ObjectTree::genericExpand()
-{
-    // 兜底：服务名对不上任何对象路径时，展开根下最多 2 个路径子节点
-    Node *root = node(nodeId(QStringLiteral("/")));
-    if (!root)
-        return;
-    int expandedPaths = 0;
-    for (const QString &cid : std::as_const(root->children)) {
-        Node *c = node(cid);
-        if (c && c->kind == QLatin1String("path") && expandedPaths < 2) {
-            autoExpandChain(c, 0);
-            ++expandedPaths;
-        }
-    }
-}
-
-/// 沿 target 路径逐级展开，返回实际到达的最深节点 id
-QString ObjectTree::expandPath(const QString &target)
-{
-    Node *n = node(nodeId(QStringLiteral("/")));
-    if (!n)
-        return QString();
-    n->expanded = true;
-    QString reached = n->id;
-    QString cur = QStringLiteral("/");
-
-    const QStringList segs = target.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-    for (const QString &seg : segs) {
-        if (!n->loaded)
-            load(n->id);
-        cur = joinPath(cur, seg);
-        Node *child = node(nodeId(cur));
-        if (!child)
-            break; // 路径对不上就停在能到达的那一级
-        child->expanded = true;
-        reached = child->id;
-        n = child;
-    }
-
-    // 关键：把到达的节点也加载出来，否则"已展开"却没有子节点可显示，
-    // locateService 也找不到它下面的接口。
-    if (!n->loaded)
-        load(n->id);
-    return reached;
-}
-
 void ObjectTree::locateService()
 {
     m_focusId.clear();
-    const QString target = pathForDest(m_dest);
-
-    if (!target.isEmpty()) {
-        const QString reached = expandPath(target);
-        if (reached != nodeId(QStringLiteral("/"))) {
-            m_focusId = reached;
-
-            // 到达对象后决定展开什么：
-            // - 下面还有子路径（例如 /org/freedesktop/Accounts 底下是一堆
-            //   User1000 用户对象）→ 子对象才是主体，接口保持折叠，
-            //   否则接口的方法会把这堆子对象挤到看不见的地方
-            // - 没有子路径（叶子对象，例如 /org/deepin/dde/Timedate1）
-            //   → 展开它自己的接口，让方法直接可见
-            Node *n = node(reached);
-            if (n) {
-                bool hasChildPath = false;
-                for (const QString &cid : std::as_const(n->children)) {
-                    const Node *c = node(cid);
-                    if (c && c->kind == QLatin1String("path")) {
-                        hasChildPath = true;
-                        break;
-                    }
-                }
-                if (!hasChildPath) {
-                    for (const QString &cid : std::as_const(n->children)) {
-                        Node *c = node(cid);
-                        if (c && c->kind == QLatin1String("interface") && !c->standard) {
-                            c->expanded = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            return;
-        }
+    Node *target = node(nodeId(pathForDest(m_dest)));
+    if (!target)
+        return;
+    m_focusId = target->id;
+    target->expanded = true;
+    QString ancestor = target->path;
+    while (ancestor != QLatin1String("/")) {
+        ancestor.truncate(qMax<qsizetype>(1, ancestor.lastIndexOf(QLatin1Char('/'))));
+        node(nodeId(ancestor))->expanded = true;
     }
-    genericExpand();
+    if (Node *iface = node(ifaceId(target->path, m_dest)))
+        iface->expanded = true;
+    buildRows();
 }
 
 void ObjectTree::setFilter(const QString &f)
@@ -175,50 +103,115 @@ void ObjectTree::setFilter(const QString &f)
 
 void ObjectTree::setService(const QString &bus, const QString &dest)
 {
+    if (m_bus == bus && m_dest == dest)
+        return;
     m_bus = bus;
     m_dest = dest;
+    refresh();
+}
+
+void ObjectTree::refresh()
+{
     m_error.clear();
-    m_ready = false;
+    m_focusId.clear();
+    m_ready = m_dest.isEmpty();
+    m_serviceInfo.clear();
+    m_infoRequest = m_pathRequest = 0;
+    m_pendingPaths.clear();
+    m_nextPath = 0;
 
     qDeleteAll(m_nodes);
     m_nodes.clear();
     m_roots.clear();
 
     emit serviceChanged();
-    if (dest.isEmpty()) {
-        buildRows();
+    emit serviceInfoChanged();
+    buildRows();
+    if (!m_dest.isEmpty())
+        m_infoRequest = m_bridge->inspect(m_bus, m_dest);
+}
+
+void ObjectTree::inspectionFinished(quint64 id, const QVariantMap &result)
+{
+    if (id == m_infoRequest) {
+        m_infoRequest = 0;
+        m_serviceInfo = result;
+        emit serviceInfoChanged();
+        if (result.value(QStringLiteral("owner")).toString().isEmpty()) {
+            m_error = result.value(QStringLiteral("error")).toString();
+            finishScan();
+        } else {
+            m_pendingPaths.append(QStringLiteral("/"));
+            inspectNext();
+        }
+    } else if (id == m_pathRequest) {
+        m_pathRequest = 0;
+        const QString path = m_pendingPaths.at(m_nextPath - 1);
+        Node *n = addPath(path);
+        if (!n->loaded) {
+            n->loaded = true;
+            n->error = result.value(QStringLiteral("error")).toString();
+            addItems(n, result.value(QStringLiteral("items")).toList());
+        }
+        inspectNext();
+    }
+}
+
+void ObjectTree::inspectNext()
+{
+    while (m_nextPath < m_pendingPaths.size()) {
+        const QString &path = m_pendingPaths.at(m_nextPath++);
+        if (const Node *n = node(nodeId(path)); n && n->loaded)
+            continue;
+        m_pathRequest = m_bridge->inspect(
+            m_bus, m_serviceInfo.value(QStringLiteral("owner")).toString(), path);
         return;
     }
-
-    createRoot();
-    buildRows();
+    finishScan();
 }
 
-void ObjectTree::refresh()
+void ObjectTree::finishScan()
 {
-    if (m_dest.isEmpty())
-        return;
-    const QString bus = m_bus;
-    const QString dest = m_dest;
-    setService(bus, dest);
-}
-
-void ObjectTree::createRoot()
-{
-    auto *root = new Node;
-    root->id = nodeId(QStringLiteral("/"));
-    root->kind = QStringLiteral("path");
-    root->name = QStringLiteral("/");
-    root->path = QStringLiteral("/");
-    root->expanded = true;
-    m_nodes.insert(root->id, root);
-    m_roots.append(root->id);
-    load(root->id);
-
-    // 直接定位到"与服务名对应的对象路径"，省掉在几十个兄弟节点里翻找
-    locateService();
-
+    m_pendingPaths.clear();
+    for (Node *n : std::as_const(m_nodes)) {
+        std::sort(n->children.begin(), n->children.end(), [](const QString &a, const QString &b) {
+            const bool aPath = a.startsWith(QLatin1String("p:"));
+            const bool bPath = b.startsWith(QLatin1String("p:"));
+            return aPath != bPath ? aPath : a < b;
+        });
+        n->expanded = n->kind == QLatin1String("path") && !n->children.isEmpty()
+                      && n->children.back().startsWith(QLatin1String("p:"));
+    }
+    if (Node *root = node(nodeId(QStringLiteral("/")))) {
+        root->expanded = true;
+        m_error = root->error;
+        if (root->children.isEmpty())
+            m_roots.clear();
+    }
     m_ready = true;
+    if (node(nodeId(pathForDest(m_dest))))
+        locateService();
+    else
+        buildRows();
+}
+
+ObjectTree::Node *ObjectTree::addPath(const QString &path)
+{
+    const QString id = nodeId(path);
+    if (Node *existing = node(id))
+        return existing;
+    auto *n = new Node;
+    n->id = id;
+    n->kind = QStringLiteral("path");
+    n->path = path;
+    const qsizetype slash = path.lastIndexOf(QLatin1Char('/'));
+    n->name = path == QLatin1String("/") ? path : path.mid(slash + 1);
+    m_nodes.insert(id, n);
+    if (path == QLatin1String("/"))
+        m_roots.append(id);
+    else
+        addPath(path.left(qMax<qsizetype>(1, slash)))->children.append(id);
+    return n;
 }
 
 void ObjectTree::toggle(const QString &id)
@@ -226,120 +219,43 @@ void ObjectTree::toggle(const QString &id)
     Node *n = node(id);
     if (!n)
         return;
-    if (!n->loaded)
-        load(id);
     n->expanded = !n->expanded;
     buildRows();
 }
 
-void ObjectTree::autoExpandChain(Node *n, int guard)
+void ObjectTree::addItems(Node *n, const QVariantList &items)
 {
-    // 单链自动展开：让用户一进来就能看到有内容的层级，而不是一路点下去。
-    // 判定条件是"路径子节点恰好一个"，接口有多少个不影响——
-    // 因为有些实现（UOS 的 dbus-daemon）会在每一级祖先路径上重复报告
-    // 总线驱动的接口，不能用"子节点总数==1"来判定。
-    while (n && guard < kAutoExpandDepth) {
-        if (!n->loaded)
-            load(n->id);
-
-        int pathChildren = 0;
-        QString onlyPath;
-        for (const QString &cid : n->children) {
-            Node *c = node(cid);
-            if (c && c->kind == QLatin1String("path")) {
-                ++pathChildren;
-                onlyPath = cid;
-            }
-        }
-
-        n->expanded = true;
-        if (pathChildren != 1)
-            break;
-        n = node(onlyPath);
-        ++guard;
-    }
-}
-
-void ObjectTree::load(const QString &id)
-{
-    Node *n = node(id);
-    if (!n || n->loaded)
-        return;
-    if (n->kind == QLatin1String("path")) {
-        loadPath(n);
-    }
-    n->loaded = true;
-}
-
-void ObjectTree::loadPath(Node *n)
-{
-    const QVariantMap res = m_bridge->introspectTree(m_bus, m_dest, n->path);
-    if (!res.value(QStringLiteral("ok")).toBool()) {
-        const QString err = res.value(QStringLiteral("error")).toString();
-        if (n->path == QLatin1String("/"))
-            m_error = err.isEmpty() ? QStringLiteral("该服务没有提供内省信息") : err;
-        return;
-    }
-
-    const QVariantList items = res.value(QStringLiteral("items")).toList();
-
-    // 有些实现（例如 UOS 的 dbus-daemon）会在每一级祖先路径上重复报告
-    // 同一批接口。如果本级的接口集合与父级完全相同，就视为"继承而来"，
-    // 不再重复显示——这样 / 和 /org、/org/freedesktop 不会各刷一遍。
-    QStringList inherited;
-    if (!n->parentId.isEmpty()) {
-        if (const Node *p = node(n->parentId))
-            inherited = p->ownIfaces;
-    }
-    QStringList ownIfaces;
-    for (const QVariant &iv : items) {
-        const QVariantMap im = iv.toMap();
-        if (im.value(QStringLiteral("kind")).toString() == QLatin1String("interface"))
-            ownIfaces.append(im.value(QStringLiteral("name")).toString());
-    }
-    n->ownIfaces = ownIfaces;
-    const bool allInherited = !ownIfaces.isEmpty() && ownIfaces == inherited;
-
     for (const QVariant &iv : items) {
         const QVariantMap im = iv.toMap();
         const QString kind = im.value(QStringLiteral("kind")).toString();
         const QString name = im.value(QStringLiteral("name")).toString();
 
         if (kind == QLatin1String("node")) {
-            // 有些实现会在一个 <node> 里给出完整相对路径
-            // （UOS 的 dbus-daemon 就是 "org/freedesktop/DBus"），
-            // 拆成逐级路径节点，保证层级关系正确。
-            Node *attachTo = n;
-            QString curPath = n->path;
-            const QStringList segs = name.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-            for (const QString &seg : segs) {
-                curPath = joinPath(curPath, seg);
-                const QString cid = nodeId(curPath);
-                Node *existing = m_nodes.value(cid, nullptr);
-                if (existing) {
-                    attachTo = existing;
-                    continue;
-                }
-                auto *created = new Node;
-                created->id = cid;
-                created->path = curPath;
-                created->kind = QStringLiteral("path");
-                created->name = seg;
-                created->parentId = attachTo->id;
-                m_nodes.insert(cid, created);
-                if (!attachTo->children.contains(cid))
-                    attachTo->children.append(cid);
-                attachTo = created;
+            if (name.isEmpty())
+                continue;
+            const QString base = joinPath(n->path, QString());
+            const QString path = name.startsWith(QLatin1Char('/')) ? name : base + name;
+            if (!path.startsWith(base) || path.size() == base.size() || path.endsWith(QLatin1Char('/'))
+                || path.contains(QLatin1String("//")) || path.count(QLatin1Char('/')) > 128)
+                continue;
+            Node *child = addPath(path);
+            if (child->loaded)
+                continue;
+            const QVariantList nested = im.value(QStringLiteral("items")).toList();
+            if (nested.isEmpty()) {
+                m_pendingPaths.append(path);
+            } else {
+                child->loaded = true;
+                addItems(child, nested);
             }
         } else if (kind == QLatin1String("interface")) {
-            if (allInherited)
-                continue; // 与父级完全相同 → 继承来的，不重复显示
             auto *iface = new Node;
             iface->id = ifaceId(n->path, name);
             iface->kind = QStringLiteral("interface");
             iface->name = name;
             iface->iface = name;
             iface->path = n->path;
+            iface->annotations = im.value(QStringLiteral("annotations")).toMap();
             iface->standard = isStandardIface(name);
             iface->loaded = true;
             if (m_nodes.contains(iface->id)) {
@@ -471,10 +387,12 @@ QVariantMap ObjectTree::rowOf(const Node *n, int depth) const
         { QStringLiteral("id"), n->id },
         { QStringLiteral("kind"), n->kind },
         { QStringLiteral("name"), n->name },
+        { QStringLiteral("error"), n->error },
         { QStringLiteral("detail"), n->detail },
         { QStringLiteral("path"), n->path },
         { QStringLiteral("iface"), n->iface },
         { QStringLiteral("member"), n->member },
+        { QStringLiteral("annotations"), n->annotations },
         { QStringLiteral("argType"), n->argType },
         { QStringLiteral("argText"), n->argText },
         { QStringLiteral("retText"), n->retText },
@@ -482,11 +400,7 @@ QVariantMap ObjectTree::rowOf(const Node *n, int depth) const
         { QStringLiteral("inSig"), n->inSig },
         { QStringLiteral("outSig"), n->outSig },
         { QStringLiteral("depth"), depth },
-        // 未加载的路径节点乐观地认为"可以展开"，否则行上没有箭头，
-        // 用户根本不知道它点得开——accountsservice 的 User* 就是栽在这里。
-        { QStringLiteral("hasChildren"),
-          !n->children.isEmpty()
-              || (n->kind == QLatin1String("path") && !n->loaded) },
+        { QStringLiteral("hasChildren"), !n->children.isEmpty() },
         { QStringLiteral("expanded"), n->expanded },
         { QStringLiteral("bus"), m_bus },
         { QStringLiteral("dest"), m_dest },
@@ -510,8 +424,6 @@ void ObjectTree::expandAll()
         Node *n = node(id);
         if (!n)
             continue;
-        if (!n->loaded)
-            load(n->id);
         n->expanded = true;
         ++guard;
         for (const QString &cid : std::as_const(n->children)) {

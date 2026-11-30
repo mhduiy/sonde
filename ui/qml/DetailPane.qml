@@ -11,6 +11,39 @@ Rectangle {
 
     property var node: null
     property string bus: "session"
+    readonly property var serviceInfo: tree.serviceInfo
+    readonly property var serviceFields: [
+        ["服务名", tree.service],
+        ["唯一名称", serviceInfo.owner],
+        ["总线地址", serviceInfo.address],
+        ["可按需启动", serviceInfo.activatable == null ? null : (serviceInfo.activatable ? "是" : "否")],
+        ["进程名", serviceInfo.process],
+        ["PID", serviceInfo.pid],
+        ["UID", serviceInfo.uid],
+        ["可执行文件", serviceInfo.executable],
+        ["命令行", serviceInfo.command]
+    ]
+    property string openDiagnostics: ""
+
+    Connections {
+        target: tree
+        function onServiceChanged() {
+            root.openDiagnostics = ""
+            detailScroll.contentItem.contentY = 0
+        }
+    }
+
+    component ReadOnlyValue: TextEdit {
+        readOnly: true
+        selectByMouse: true
+        textFormat: TextEdit.PlainText
+        wrapMode: TextEdit.Wrap
+        color: theme.text
+        selectionColor: theme.selected
+        selectedTextColor: theme.text
+        font.family: "monospace"
+        font.pixelSize: 12
+    }
 
     // 属性读取
     property var propRows: []
@@ -157,7 +190,7 @@ Rectangle {
 
                     Label {
                         Layout.fillWidth: true
-                        text: root.node ? root.node.name : "详情"
+                        text: root.node ? root.node.name : (tree.service ? "服务详情" : "详情")
                         color: theme.text
                         font.bold: true
                         font.family: "monospace"
@@ -203,15 +236,11 @@ Rectangle {
         Label {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            visible: root.node === null
+            visible: tree.service === ""
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
             wrapMode: Text.WordWrap
-            text: "在中间的树里点一个节点\n\n"
-                  + "· 双击能展开/收起；双击属性会直接读值\n"
-                  + "· 方法可以在这里填参数直接调用\n"
-                  + "· 属性可以读取（支持定时轮询）也可以写入\n"
-                  + "· 信号可以加入监听列表"
+            text: "从左侧选择服务，查看所属进程和连接信息。"
             color: theme.textFaint
             font.pixelSize: 12
         }
@@ -221,7 +250,7 @@ Rectangle {
             id: detailScroll
             Layout.fillWidth: true
             Layout.fillHeight: true
-            visible: root.node !== null
+            visible: tree.service !== ""
             // AlwaysOn：DTK 的滚动条在 AsNeeded 下不滚动就完全透明，面板内容比
             // 窗口高时用户根本看不出这里能滚（内容装得下 DTK 会自己藏起来）。
             // 注意：换了实例就得自己摆位置——DTK 那套 x/y/height 是写在它内部的
@@ -240,6 +269,86 @@ Rectangle {
                 x: 12
                 spacing: 10
 
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 10
+                    visible: root.node === null
+                    spacing: 8
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: !root.serviceInfo.owner
+                        text: root.serviceInfo.error || (tree.ready ? tree.error : "正在读取连接信息…")
+                        color: theme.textDim
+                        wrapMode: Text.Wrap
+                    }
+
+                    Repeater {
+                        model: root.serviceFields
+                        delegate: RowLayout {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Label {
+                                Layout.preferredWidth: 76
+                                Layout.alignment: Qt.AlignTop
+                                text: parent.modelData[0]
+                                color: theme.textDim
+                                font.pixelSize: 12
+                            }
+                            ReadOnlyValue {
+                                Layout.fillWidth: true
+                                text: parent.modelData[1] == null || parent.modelData[1] === ""
+                                      ? "—" : String(parent.modelData[1])
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        implicitHeight: 1
+                        color: theme.border
+                        visible: !!root.serviceInfo.owner
+                    }
+
+                    Repeater {
+                        model: ["连接统计", "匹配规则"]
+                        delegate: ColumnLayout {
+                            id: section
+                            required property string modelData
+                            Layout.fillWidth: true
+                            visible: !!root.serviceInfo.owner
+                            readonly property bool expanded: root.openDiagnostics === modelData
+
+                            D.Button {
+                                Layout.fillWidth: true
+                                text: (section.expanded ? "▾  " : "▸  ") + section.modelData
+                                onClicked: root.openDiagnostics = section.expanded ? "" : section.modelData
+                            }
+                            ReadOnlyValue {
+                                Layout.fillWidth: true
+                                visible: section.expanded
+                                text: {
+                                    if (!section.expanded)
+                                        return ""
+                                    if (section.modelData === "匹配规则") {
+                                        var rules = root.serviceInfo.matchRules
+                                        return rules == null ? "总线未提供匹配规则，或当前无权读取。"
+                                                             : (rules.length ? rules.join("\n") : "没有匹配规则。")
+                                    }
+                                    var stats = root.serviceInfo.statistics
+                                    if (stats == null)
+                                        return "总线未提供连接统计，或当前无权读取。"
+                                    return Object.keys(stats).sort().map(function (key) {
+                                        return key + " = " + stats[key]
+                                    }).join("\n")
+                                }
+                            }
+                        }
+                    }
+                }
                 // ---- 方法：参数编辑器 ----
                 CallForm {
                     id: callForm
@@ -475,6 +584,17 @@ Rectangle {
                     spacing: 6
                     visible: root.node !== null && root.node.kind === "interface"
 
+                    ReadOnlyValue {
+                        Layout.fillWidth: true
+                        visible: text !== ""
+                        text: {
+                            var annotations = root.node && root.node.annotations
+                            return annotations ? Object.keys(annotations).sort().map(function (key) {
+                                return key + " = " + annotations[key]
+                            }).join("\n") : ""
+                        }
+                    }
+
                     Label {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
@@ -494,6 +614,15 @@ Rectangle {
                     Layout.fillWidth: true
                     spacing: 6
                     visible: root.node !== null && root.node.kind === "path"
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: root.node !== null && !!root.node.error
+                        text: root.node ? root.node.error || "" : ""
+                        wrapMode: Text.Wrap
+                        color: theme.error
+                        font.pixelSize: 12
+                    }
 
                     Label {
                         Layout.fillWidth: true
