@@ -13,6 +13,9 @@ Rectangle {
     color: theme.surface
 
     property var names: []
+    property var runningByName: ({})
+    property string snapshotError: ""
+    property double requestId: 0
     property string query: ""
 
     /// 唯一名（:1.x）排到已知服务后面，再按名字排序
@@ -29,8 +32,6 @@ Rectangle {
             else
                 wellKnown.push(n)
         }
-        wellKnown.sort()
-        unique.sort()
         return wellKnown.concat(unique)
     }
 
@@ -43,11 +44,52 @@ Rectangle {
     }
 
     function refresh() {
-        names = bridge.listNames(root.bus)
+        if (requestId === 0)
+            requestId = bridge.listServices(root.bus)
     }
 
-    onBusChanged: refresh()
+    onBusChanged: {
+        requestId = 0
+        names = []
+        runningByName = ({})
+        snapshotError = ""
+        refresh()
+    }
     Component.onCompleted: refresh()
+
+    Timer {
+        interval: 3000
+        running: root.visible
+        repeat: true
+        onTriggered: root.refresh()
+    }
+
+    Connections {
+        target: bridge
+        function onInspectionFinished(id, result) {
+            if (id !== root.requestId)
+                return
+            root.requestId = 0
+            root.snapshotError = result.error || ""
+            if (!result.services)
+                return
+
+            var next = Object.keys(result.services).sort()
+            root.runningByName = result.services
+            if (next.length !== root.names.length || next.some((name, i) => name !== root.names[i])) {
+                var wasEmpty = root.names.length === 0
+                root.names = next
+                if (wasEmpty)
+                    root.scrollToService()
+            }
+        }
+    }
+
+    function scrollToService() {
+        var idx = root.filtered.indexOf(tree.service)
+        if (idx >= 0)
+            Qt.callLater(function () { list.positionViewAtIndex(idx, ListView.Contain) })
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -96,7 +138,7 @@ Rectangle {
                         // 子项里 `hovered` 也不在作用域，得写 parent.hovered。
                         D.ToolTip {
                             visible: parent.hovered
-                            text: "重新列出总线上的服务"
+                            text: root.snapshotError || "刷新服务列表和运行状态"
                         }
                     }
                 }
@@ -118,6 +160,16 @@ Rectangle {
             }
         }
 
+        Label {
+            Layout.fillWidth: true
+            Layout.margins: 8
+            visible: root.snapshotError !== ""
+            text: "无法刷新服务状态"
+            color: theme.error
+            font.pixelSize: 11
+            wrapMode: Text.Wrap
+        }
+
         ListView {
             id: list
             Layout.fillWidth: true
@@ -136,6 +188,21 @@ Rectangle {
                 readonly property bool isUnique: modelData.startsWith(":")
                 readonly property bool isBus: modelData === "org.freedesktop.DBus"
                 readonly property bool current: tree.service === modelData
+                readonly property var running: root.snapshotError === ""
+                                               ? root.runningByName[modelData] : undefined
+                readonly property color statusColor: running === true ? theme.ok
+                                                     : running === false ? theme.warn : theme.textDim
+                readonly property string statusDescription: running === false ? "未运行，可按需启动"
+                                                           : running === true ? "运行中（已注册到总线）"
+                                                           : "运行状态未知"
+
+                Accessible.name: modelData + "，" + statusDescription
+
+                D.ToolTip {
+                    visible: row.hovered
+                    delay: 650
+                    text: row.modelData + "\n" + row.statusDescription
+                }
 
                 highlighted: current
                 background: Rectangle {
@@ -176,6 +243,14 @@ Rectangle {
                             font.pixelSize: 9
                         }
                     }
+                    Rectangle {
+                        implicitWidth: 7
+                        implicitHeight: 7
+                        radius: width / 2
+                        color: row.running === true ? row.statusColor : "transparent"
+                        border.color: row.statusColor
+                        border.width: 1
+                    }
                 }
             }
         }
@@ -184,11 +259,7 @@ Rectangle {
     // 服务切换时（比如点了消息里的 sender）滚到它那里去
     Connections {
         target: tree
-        function onServiceChanged() {
-            var idx = root.filtered.indexOf(tree.service)
-            if (idx >= 0)
-                Qt.callLater(function () { list.positionViewAtIndex(idx, ListView.Contain) })
-        }
+        function onServiceChanged() { root.scrollToService() }
     }
 
     D.Menu {

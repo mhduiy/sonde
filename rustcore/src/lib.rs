@@ -10,7 +10,7 @@
 
 mod sig;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -37,10 +37,6 @@ unsafe impl Send for Ctx {}
 unsafe impl Sync for Ctx {}
 
 enum Cmd {
-    ListNames {
-        bus: String,
-        reply: Sender<Result<String, String>>,
-    },
     Inspect {
         bus: String,
         dest: String,
@@ -178,13 +174,14 @@ fn get_conn<'a>(
     Ok(conns.get(bus).expect("刚插入"))
 }
 
-fn list_names(c: &Connection) -> Result<String, String> {
+fn list_services(c: &Connection) -> Result<String, String> {
     let proxy = DBusProxy::new(c).map_err(|e| e.to_string())?;
-    let mut names = proxy.list_names().map_err(|e| e.to_string())?;
-    names.extend(proxy.list_activatable_names().unwrap_or_default());
-    names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    names.dedup();
-    serde_json::to_string(&names).map_err(|e| e.to_string())
+    let activatable = proxy.list_activatable_names().unwrap_or_default();
+    let running = proxy.list_names().map_err(|e| e.to_string())?;
+    let mut services = BTreeMap::new();
+    services.extend(activatable.iter().map(|name| (name.as_str(), false)));
+    services.extend(running.iter().map(|name| (name.as_str(), true)));
+    Ok(json!({"services": services}).to_string())
 }
 
 /// 把公共名解析成唯一名。信号的 sender 是唯一名（:1.x），
@@ -383,13 +380,6 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            Cmd::ListNames { bus, reply } => {
-                let r = match get_conn(&mut conns, &bus) {
-                    Ok(c) => list_names(c),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(r);
-            }
             Cmd::Inspect { bus, dest, path, cb, ctx } => {
                 let inspect = || -> Result<String, String> {
                     if !inspectors.contains_key(&bus) {
@@ -400,7 +390,9 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
                         inspectors.insert(bus.clone(), connection);
                     }
                     let c = &inspectors[&bus];
-                    if let Some(path) = path {
+                    if dest.is_empty() {
+                        list_services(c)
+                    } else if let Some(path) = path {
                         introspect(c, &dest, &path).map(|xml| json!({"xml": xml}).to_string())
                     } else {
                         service_info(c, &bus, &dest)
@@ -563,26 +555,6 @@ pub extern "C" fn sonde_type_tree(sig_str: *const c_char) -> *mut c_char {
         match sig::type_tree(&s) {
             Ok(v) => v.to_string(),
             Err(e) => json!({ "error": e }).to_string(),
-        }
-    })
-}
-
-/// 列出总线上的所有名字（JSON 字符串数组）。
-#[no_mangle]
-pub extern "C" fn sonde_list_names(core: *mut SondeCore, bus: *const c_char) -> *mut c_char {
-    guard(move || {
-        if core.is_null() {
-            return "[]".into();
-        }
-        let core = unsafe { &*core };
-        let bus = unsafe { cstr(bus) };
-        let (tx, rx) = mpsc::channel();
-        if core.tx.send(Cmd::ListNames { bus, reply: tx }).is_err() {
-            return "[]".into();
-        }
-        match rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(s)) => s,
-            _ => "[]".into(),
         }
     })
 }

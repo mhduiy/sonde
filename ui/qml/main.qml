@@ -232,6 +232,7 @@ D.ApplicationWindow {
             }
 
             ServicePane {
+                id: servicePane
                 SplitView.preferredWidth: 276
                 SplitView.minimumWidth: 100
                 bus: root.busName
@@ -244,6 +245,10 @@ D.ApplicationWindow {
                 SplitView.minimumWidth: 120
                 onNodeSelected: (row) => { root.selectedNode = row }
                 onReadPropertyRequested: (n) => detailPane.readProperty(n)
+                onServiceStarted: (bus) => {
+                    if (bus === servicePane.bus)
+                        servicePane.refresh()
+                }
             }
 
             DetailPane {

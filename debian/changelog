@@ -1,3 +1,10 @@
+sonde (0.2.2) unstable; urgency=medium
+
+  * Show live running status as dots in the service list.
+  * Allow manual activation of stopped, activatable D-Bus services.
+
+ -- zhangkun <zhangkun2@uniontech.com>  Mon, 30 Nov 2026 15:36:11 +0800
+
 sonde (0.2.1) unstable; urgency=medium
 
   * Keep the object tree stable when reselecting a service.

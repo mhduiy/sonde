@@ -12,9 +12,18 @@ Rectangle {
     property string selectedId: ""
     /// 右键菜单当前指向的节点
     property var menuTarget: null
+    property double startRequest: 0
+    property string startBus: ""
+    property string startName: ""
+    property string startError: ""
+    readonly property bool canStart: tree.ready && tree.serviceInfo.activatable === true
+                                     && !tree.serviceInfo.owner
+    readonly property bool starting: startRequest !== 0 && startBus === tree.bus
+                                     && startName === tree.service
 
     signal nodeSelected(var row)
     signal readPropertyRequested(var node)
+    signal serviceStarted(string bus)
 
     color: theme.surface
 
@@ -41,11 +50,29 @@ Rectangle {
         function onServiceChanged() {
             root.selectedId = ""
             root.lastFocus = ""
+            root.startError = ""
         }
         function onRowsChanged() {
             if (tree.focusId !== "" && tree.focusId !== root.lastFocus) {
                 root.lastFocus = tree.focusId
                 Qt.callLater(root.scrollToFocus)
+            }
+        }
+    }
+
+    Connections {
+        target: bridge
+        function onCallFinished(id, result) {
+            if (id !== root.startRequest)
+                return
+            var selected = root.starting
+            root.startRequest = 0
+            if (result.ok) {
+                if (selected)
+                    tree.refresh()
+                root.serviceStarted(root.startBus)
+            } else if (selected) {
+                root.startError = result.error || "总线未返回错误详情"
             }
         }
     }
@@ -164,20 +191,39 @@ Rectangle {
                 text: tree.service === ""
                       ? "从左侧选一个服务\n\nSonde 会把它的对象路径、接口、方法、信号、属性层层展开"
                       : (!tree.ready ? "正在发现对象路径…"
-                                     : (tree.error !== "" ? "⚠   " + tree.error
+                                     : (tree.error !== "" ? (root.canStart ? tree.error : "⚠   " + tree.error)
                                                           : (tree.filter !== "" ? "没有匹配的对象或接口"
                                                                                 : "这个服务没有提供可展示的对象")))
-                color: tree.error !== "" ? theme.error : theme.textFaint
+                color: tree.error !== "" && !root.canStart ? theme.error : theme.textDim
                 wrapMode: Text.WordWrap
                 font.pixelSize: 13
             }
 
+            D.Button {
+                Layout.alignment: Qt.AlignHCenter
+                visible: root.canStart
+                enabled: root.startRequest === 0
+                text: root.starting ? "正在启动…" : "启动服务"
+                onClicked: {
+                    root.startError = ""
+                    root.startBus = tree.bus
+                    root.startName = tree.service
+                    root.startRequest = bridge.startService(root.startBus, root.startName)
+                    if (root.startRequest === 0)
+                        root.startError = "D-Bus 核心不可用"
+                }
+            }
+
             Label {
                 Layout.fillWidth: true
+                Layout.leftMargin: 12
+                Layout.rightMargin: 12
                 horizontalAlignment: Text.AlignHCenter
-                visible: tree.service !== "" && tree.error !== ""
-                text: "可以右键服务「加入监听列表」，仍然能看到它的消息。"
-                color: theme.textFaint
+                visible: root.startError !== ""
+                text: "启动失败：" + root.startError
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: theme.error
                 font.pixelSize: 12
             }
 

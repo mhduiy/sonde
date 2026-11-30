@@ -536,6 +536,14 @@ quint64 Bridge::call(const QString &bus, const QString &dest, const QString &pat
     return dispatchCall(bus, dest, path, iface, member, sig, args, 0);
 }
 
+quint64 Bridge::startService(const QString &bus, const QString &name)
+{
+    const QString daemon = QStringLiteral("org.freedesktop.DBus");
+    return call(bus, daemon, QStringLiteral("/org/freedesktop/DBus"), daemon,
+                QStringLiteral("StartServiceByName"), QStringLiteral("su"),
+                {strNode(name), QVariantMap{{QStringLiteral("text"), QStringLiteral("0")}}});
+}
+
 quint64 Bridge::callGetProperty(const QString &bus, const QString &dest, const QString &path,
                                 const QString &iface, const QString &prop)
 {
@@ -653,17 +661,9 @@ QString Bridge::nameOwner(const QString &bus, const QString &name) const
     return owner;
 }
 
-QStringList Bridge::listNames(const QString &bus)
+quint64 Bridge::listServices(const QString &bus)
 {
-    if (!m_core)
-        return {};
-    const QByteArray b = utf8(bus);
-    const QJsonDocument doc =
-        QJsonDocument::fromJson(takeRust(sonde_list_names(m_core, b.constData())).toUtf8());
-    QStringList out;
-    for (const QJsonValue &v : doc.array())
-        out << v.toString();
-    return out;
+    return inspect(bus, {});
 }
 
 quint64 Bridge::inspect(const QString &bus, const QString &dest, const QString &path)

@@ -23,7 +23,6 @@ void sonde_core_free(SondeCore *);
 void sonde_string_free(char *);
 char *sonde_version();
 char *sonde_type_tree(const char *sig);
-char *sonde_list_names(SondeCore *, const char *bus);
 void sonde_inspect(SondeCore *, const char *bus, const char *dest, const char *path,
                    SondeReplyCb cb, void *ctx);
 void sonde_call(SondeCore *, const char *bus, const char *dest, const char *path,
@@ -65,7 +64,8 @@ public:
     Q_INVOKABLE void clear();
 
     Q_INVOKABLE QString version() const;
-    Q_INVOKABLE QStringList listNames(const QString &bus);
+    Q_INVOKABLE quint64 listServices(const QString &bus);
+    Q_INVOKABLE quint64 startService(const QString &bus, const QString &name);
     quint64 inspect(const QString &bus, const QString &dest, const QString &path = {});
     Q_INVOKABLE QVariantList typeTree(const QString &sig);
     Q_INVOKABLE QVariantList flattenNodes(const QVariantList &nodes) const;
