@@ -9,4 +9,5 @@ Icon=sonde
 Terminal=false
 Categories=Development;Debugger;
 Keywords=D-Bus;DBus;debug;inspect;bus;monitor;
-StartupNotify=true
+StartupNotify=false
+StartupWMClass=sonde

@@ -1,90 +1,19 @@
-//! Sonde 的 D-Bus 引擎与稳定的 C ABI。
-//!
-//! 设计原则：
-//! - **只让字符串跨越 FFI 边界。** 所有富类型都序列化成 JSON 节点（见 `sig` 模块），
-//!   避免 C++/Rust 之间传递复杂结构体带来的生命周期与 ABI 风险。
-//! - **监控与调用用两条连接。** `BecomeMonitor` 之后连接只剩"收"的能力，
-//!   绝不能再用来发方法调用。
-//! - **高频消息按批下发。** 监控线程累积到 256 条或 80ms 才回调一次，
-//!   让界面侧可以一次性 `beginInsertRows`，而不是每条消息触发一次刷新。
+//! Sonde 的 D-Bus 引擎。监控和方法调用使用独立连接。
 
 pub mod native;
 mod sig;
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_void};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_io::Timer;
 use futures_lite::{future, StreamExt};
 use serde_json::{json, Value as J};
 use zbus::blocking::{Connection, MessageIterator};
-use zbus::blocking::{connection::Builder, fdo::DBusProxy, Proxy};
+use zbus::blocking::{fdo::DBusProxy, Proxy};
 use zbus::names::BusName;
-
-/// 批量消息回调：`ctx` 由调用方透传，`json` 是消息数组，`count` 是消息条数。
-pub type BatchCb = extern "C" fn(*mut c_void, *const c_char, u32);
-/// 单次调用/查询的回调。
-pub type ReplyCb = extern "C" fn(*mut c_void, *const c_char);
-
-/// 把裸指针包成 Send，让我们可以把它交给工作线程。
-#[derive(Clone, Copy)]
-struct Ctx(*mut c_void);
-unsafe impl Send for Ctx {}
-unsafe impl Sync for Ctx {}
-
-enum Cmd {
-    Inspect {
-        bus: String,
-        dest: String,
-        path: Option<String>,
-        cb: ReplyCb,
-        ctx: Ctx,
-    },
-    Call {
-        bus: String,
-        dest: String,
-        path: String,
-        iface: String,
-        member: String,
-        args_sig: String,
-        args: J,
-        cb: ReplyCb,
-        ctx: Ctx,
-    },
-    NameOwner {
-        bus: String,
-        name: String,
-        reply: Sender<Result<String, String>>,
-    },
-}
-
-pub struct SondeCore {
-    tx: Sender<Cmd>,
-    monitor_stop: Arc<AtomicBool>,
-}
-
-// ---------------------------------------------------------------- 工具函数
-
-fn cstring(s: String) -> *mut c_char {
-    let clean = s.replace('\0', "");
-    CString::new(clean)
-        .unwrap_or_else(|_| CString::new("").unwrap())
-        .into_raw()
-}
-
-unsafe fn cstr(p: *const c_char) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    CStr::from_ptr(p).to_string_lossy().into_owned()
-}
 
 fn now_us() -> u64 {
     SystemTime::now()
@@ -92,21 +21,6 @@ fn now_us() -> u64 {
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
 }
-
-/// 把 C ABI 的实现体包起来，任何 panic 都转成结构化错误而不是杀死进程。
-fn guard<F: FnOnce() -> String>(f: F) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(s) => cstring(s),
-        Err(_) => cstring(json!({ "error": "Rust 核心内部 panic" }).to_string()),
-    }
-}
-
-fn err_json(msg: &str) -> String {
-    json!({ "ok": false, "error": msg }).to_string()
-}
-
-// ---------------------------------------------------------------- 消息编码
-
 fn encode_message(m: &zbus::message::Message) -> J {
     let h = m.header();
     let ty = match h.message_type() {
@@ -149,34 +63,6 @@ fn notice(level: &str, text: &str) -> J {
     })
 }
 
-fn emit_batch(cb: BatchCb, ctx: Ctx, msgs: &[J]) {
-    if msgs.is_empty() {
-        return;
-    }
-    let payload = J::Array(msgs.to_vec()).to_string();
-    if let Ok(c) = CString::new(payload.replace('\0', "")) {
-        let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx.0, c.as_ptr(), msgs.len() as u32)));
-    }
-}
-
-// ---------------------------------------------------------------- 工作线程
-
-fn get_conn<'a>(
-    conns: &'a mut HashMap<String, Connection>,
-    bus: &str,
-) -> Result<&'a Connection, String> {
-    if !conns.contains_key(bus) {
-        let c = if bus == "system" {
-            Connection::system()
-        } else {
-            Connection::session()
-        }
-        .map_err(|e| format!("连接 {bus} 总线失败: {e}"))?;
-        conns.insert(bus.to_string(), c);
-    }
-    Ok(conns.get(bus).expect("刚插入"))
-}
-
 fn list_services(c: &Connection) -> Result<BTreeMap<String, bool>, String> {
     let proxy = DBusProxy::new(c).map_err(|e| e.to_string())?;
     let activatable = proxy.list_activatable_names().unwrap_or_default();
@@ -186,31 +72,6 @@ fn list_services(c: &Connection) -> Result<BTreeMap<String, bool>, String> {
     services.extend(running.into_iter().map(|name| (name.to_string(), true)));
     Ok(services)
 }
-
-/// 把公共名解析成唯一名。信号的 sender 是唯一名（:1.x），
-/// 监听服务时必须先解析，否则永远匹配不上。
-fn name_owner(c: &Connection, name: &str) -> Result<String, String> {
-    let body = zvariant::StructureBuilder::new()
-        .append_field(zvariant::Value::from(name))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let m = c
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "GetNameOwner",
-            &body,
-        )
-        .map_err(|e| e.to_string())?;
-    let msg_body = m.body();
-    let st: zvariant::Structure = msg_body.deserialize().map_err(|e| e.to_string())?;
-    match st.fields().first() {
-        Some(zvariant::Value::Str(s)) => Ok(json!({ "owner": s.to_string() }).to_string()),
-        _ => Ok("{}".to_string()),
-    }
-}
-
 const BUS_NAME: &str = "org.freedesktop.DBus";
 
 fn inspection_address(bus: &str) -> zbus::Result<zbus::Address> {
@@ -371,66 +232,6 @@ fn do_call(
     })
 }
 
-fn worker(rx: mpsc::Receiver<Cmd>) {
-    let mut conns: HashMap<String, Connection> = HashMap::new();
-    let mut inspectors: HashMap<String, Connection> = HashMap::new();
-
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            Cmd::Inspect { bus, dest, path, cb, ctx } => {
-                let inspect = || -> Result<String, String> {
-                    if !inspectors.contains_key(&bus) {
-                        let connection = inspection_address(&bus)
-                            .and_then(Builder::address)
-                            .and_then(|builder| builder.method_timeout(Duration::from_secs(5)).build())
-                            .map_err(|e| e.to_string())?;
-                        inspectors.insert(bus.clone(), connection);
-                    }
-                    let c = &inspectors[&bus];
-                    if dest.is_empty() {
-                        list_services(c).map(|services| json!({"services": services}).to_string())
-                    } else if let Some(path) = path {
-                        introspect(c, &dest, &path).map(|xml| json!({"xml": xml}).to_string())
-                    } else {
-                        service_info(c, &bus, &dest)
-                    }
-                };
-                let out = inspect().unwrap_or_else(|e| err_json(&e));
-                if let Ok(out) = CString::new(out) {
-                    let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx.0, out.as_ptr())));
-                }
-            }
-            Cmd::NameOwner { bus, name, reply } => {
-                let r = match get_conn(&mut conns, &bus) {
-                    Ok(c) => name_owner(c, &name),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(r);
-            }
-            Cmd::Call {
-                bus,
-                dest,
-                path,
-                iface,
-                member,
-                args_sig,
-                args,
-                cb,
-                ctx,
-            } => {
-                let out = get_conn(&mut conns, &bus)
-                    .and_then(|c| do_call(c, &dest, &path, &iface, &member, &args_sig, &args))
-                    .map(|reply| reply.to_string()).unwrap_or_else(|e| err_json(&e));
-                if let Ok(c) = CString::new(out.replace('\0', "")) {
-                    let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx.0, c.as_ptr())));
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- 监控线程
-
 fn monitor_loop(bus: String, mut emit: impl FnMut(&[J]), stop: Arc<AtomicBool>) {
     let conn = if bus == "system" {
         Connection::system()
@@ -510,183 +311,4 @@ fn monitor_loop(bus: String, mut emit: impl FnMut(&[J]), stop: Arc<AtomicBool>) 
     if !buf.is_empty() {
         emit(&buf);
     }
-}
-
-// ---------------------------------------------------------------- C ABI
-
-#[no_mangle]
-pub extern "C" fn sonde_version() -> *mut c_char {
-    cstring(env!("CARGO_PKG_VERSION").to_string())
-}
-
-#[no_mangle]
-pub extern "C" fn sonde_core_new() -> *mut SondeCore {
-    let (tx, rx) = mpsc::channel::<Cmd>();
-    let _ = thread::Builder::new()
-        .name("sonde-worker".into())
-        .spawn(move || worker(rx));
-    let core = SondeCore {
-        tx,
-        monitor_stop: Arc::new(AtomicBool::new(false)),
-    };
-    Box::into_raw(Box::new(core))
-}
-
-#[no_mangle]
-pub extern "C" fn sonde_core_free(p: *mut SondeCore) {
-    if p.is_null() {
-        return;
-    }
-    let core = unsafe { Box::from_raw(p) };
-    core.monitor_stop.store(true, Ordering::Relaxed);
-    drop(core);
-}
-
-#[no_mangle]
-pub extern "C" fn sonde_string_free(p: *mut c_char) {
-    if !p.is_null() {
-        unsafe {
-            drop(CString::from_raw(p));
-        }
-    }
-}
-
-/// 由签名生成参数表单所需的类型树（JSON 数组）。
-#[no_mangle]
-pub extern "C" fn sonde_type_tree(sig_str: *const c_char) -> *mut c_char {
-    guard(move || {
-        let s = unsafe { cstr(sig_str) };
-        match sig::type_tree(&s) {
-            Ok(v) => v.to_string(),
-            Err(e) => json!({ "error": e }).to_string(),
-        }
-    })
-}
-
-/// 把公共名解析成唯一名，返回 `{"owner":":1.x"}`。
-#[no_mangle]
-pub extern "C" fn sonde_name_owner(
-    core: *mut SondeCore,
-    bus: *const c_char,
-    name: *const c_char,
-) -> *mut c_char {
-    guard(move || {
-        if core.is_null() {
-            return "{}".into();
-        }
-        let core = unsafe { &*core };
-        let (bus, name) = unsafe { (cstr(bus), cstr(name)) };
-        let (tx, rx) = mpsc::channel();
-        if core.tx.send(Cmd::NameOwner { bus, name, reply: tx }).is_err() {
-            return "{}".into();
-        }
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(s)) => s,
-            _ => "{}".into(),
-        }
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn sonde_inspect(
-    core: *mut SondeCore,
-    bus: *const c_char,
-    dest: *const c_char,
-    path: *const c_char,
-    cb: ReplyCb,
-    ctx: *mut c_void,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let cmd = Cmd::Inspect {
-            bus: unsafe { cstr(bus) },
-            dest: unsafe { cstr(dest) },
-            path: (!path.is_null()).then(|| unsafe { cstr(path) }),
-            cb,
-            ctx: Ctx(ctx),
-        };
-        if core.is_null() || unsafe { (*core).tx.send(cmd) }.is_err() {
-            cb(ctx, c"{\"error\":\"D-Bus 核心不可用\"}".as_ptr());
-        }
-    }));
-}
-
-/// 发起一次方法调用。结果通过 `cb` 异步回传。
-#[no_mangle]
-pub extern "C" fn sonde_call(
-    core: *mut SondeCore,
-    bus: *const c_char,
-    dest: *const c_char,
-    path: *const c_char,
-    iface: *const c_char,
-    member: *const c_char,
-    args_sig: *const c_char,
-    args_json: *const c_char,
-    cb: ReplyCb,
-    ctx: *mut c_void,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if core.is_null() {
-            return;
-        }
-        let core = unsafe { &*core };
-        let (bus, dest, path, iface, member, args_sig) = unsafe {
-            (
-                cstr(bus),
-                cstr(dest),
-                cstr(path),
-                cstr(iface),
-                cstr(member),
-                cstr(args_sig),
-            )
-        };
-        let raw = unsafe { cstr(args_json) };
-        let args: J = serde_json::from_str(&raw).unwrap_or_else(|_| json!([]));
-        let _ = core.tx.send(Cmd::Call {
-            bus,
-            dest,
-            path,
-            iface,
-            member,
-            args_sig,
-            args,
-            cb,
-            ctx: Ctx(ctx),
-        });
-    }));
-}
-
-/// 开始监听总线。0 = 成功启动，-1 = 失败。
-#[no_mangle]
-pub extern "C" fn sonde_monitor_start(
-    core: *mut SondeCore,
-    bus: *const c_char,
-    cb: BatchCb,
-    ctx: *mut c_void,
-) -> i32 {
-    if core.is_null() {
-        return -1;
-    }
-    let core = unsafe { &*core };
-    let bus = unsafe { cstr(bus) };
-    let stop = core.monitor_stop.clone();
-    stop.store(false, Ordering::Relaxed);
-    // 先把裸指针包成 Send 的 Ctx，否则闭包无法跨线程。
-    let ctx = Ctx(ctx);
-    match thread::Builder::new()
-        .name("sonde-monitor".into())
-        .spawn(move || monitor_loop(bus, |msgs| emit_batch(cb, ctx, msgs), stop))
-    {
-        Ok(_) => 0,
-        Err(_) => -1,
-    }
-}
-
-/// 请求停止监听。监控线程会在下一次批处理时退出。
-#[no_mangle]
-pub extern "C" fn sonde_monitor_stop(core: *mut SondeCore) {
-    if core.is_null() {
-        return;
-    }
-    let core = unsafe { &*core };
-    core.monitor_stop.store(true, Ordering::Relaxed);
 }

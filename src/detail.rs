@@ -7,7 +7,7 @@ use gpui_kit::{*, prelude::FluentBuilder as _, component::{ActiveTheme as _, Dis
 use serde_json::{Value, json};
 use sondecore::native::{Inspector, type_tree};
 
-use crate::{bus::Node, view::{Palette, tag}};
+use crate::{bus::Node, view::{Palette, access_badge, tag}};
 
 type Path = Vec<String>;
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
@@ -52,7 +52,7 @@ impl Detail {
         self.fields.clear();
         let signature = match &self.node {
             Some(n) if n.kind == "method" => input_sig(n),
-            Some(n) if n.kind == "property" && n.access.contains("write") => n.signature.clone(),
+            Some(n) if n.writable() => n.signature.clone(),
             _ => String::new(),
         };
         self.form = type_tree(&signature).unwrap_or_else(|error| { self.form_error = error; json!([]) });
@@ -76,6 +76,20 @@ impl Detail {
                 node["text"] = json!(field.read(cx).value().as_str());
             }
         }
+    }
+
+    pub fn arguments_for(&mut self, node: &Node, cx: &App) -> Result<Option<Value>, String> {
+        if self.node.as_ref() != Some(node) { return Ok(None); }
+        self.validate_variants(cx)?;
+        self.commit_fields(cx);
+        Ok(Some(self.form.clone()))
+    }
+
+    fn validate_variants(&self, cx: &App) -> Result<(), String> {
+        if self.fields.iter().any(|(path, field)| {
+            at(&self.form, path).is_some_and(|node| node["kind"] == "variant"
+                && node["text"].as_str() != Some(field.read(cx).value().trim()))
+        }) { Err("请先应用新的变体类型".into()) } else { Ok(()) }
     }
 
     fn mutate_form(&mut self, path: &Path, remove: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -142,14 +156,11 @@ impl Detail {
     fn request(&mut self, operation: Operation, cx: &mut Context<Self>) {
         if self.pending.is_some() { return; }
         let Some(node) = self.node.clone() else { return };
-        let readable = node.access.is_empty() || node.access.contains("read");
-        if matches!(operation, Operation::Read) && (node.kind != "property" || !readable) { return; }
-        if matches!(operation, Operation::Write) && (node.kind != "property" || !node.access.contains("write")) { return; }
-        if matches!(operation, Operation::Call | Operation::Write) && self.fields.iter().any(|(path, field)| {
-            at(&self.form, path).is_some_and(|node| node["kind"] == "variant"
-                && node["text"].as_str() != Some(field.read(cx).value().trim()))
-        }) {
-            self.error = "请先应用新的变体类型".into();
+        let readable = node.readable();
+        if matches!(operation, Operation::Read) && !readable { return; }
+        if matches!(operation, Operation::Write) && !node.writable() { return; }
+        if matches!(operation, Operation::Call | Operation::Write) && let Err(error) = self.validate_variants(cx) {
+            self.error = error;
             cx.notify();
             return;
         }
@@ -161,13 +172,8 @@ impl Detail {
         self.pending = Some(cx.spawn(async move |this, cx| {
             let reply = cx.background_spawn(async move {
                 let inspector = Inspector::connect(&bus)?;
-                let read = || {
-                    let reply = inspector.call(&dest, &node.path, PROPERTIES, "Get", "ss", &json!([
-                        {"text": node.interface}, {"text": node.name}
-                    ]))?;
-                    let item = reply["args"][0]["items"][0]["node"].clone();
-                    if item.is_null() { Err("返回体不含属性值".into()) } else { Ok(vec![item]) }
-                };
+                let read = || inspector.read_property(&dest, &node.path, &node.interface, &node.name)
+                    .map(|value| vec![value]);
                 match operation {
                     Operation::Read => read().map(|args| (Some(args), "读取成功", String::new())),
                     Operation::Write => {
@@ -277,14 +283,14 @@ impl Render for Detail {
         let Some(node) = &self.node else { return body };
         let node = node.clone();
         body = body.child(div().flex().items_center().gap_2().child(tag(&node.kind, palette))
-            .child(div().font_semibold().text_size(px(16.)).child(node.name.clone())))
+            .child(div().font_semibold().text_size(px(16.)).child(node.name.clone()))
+            .when(node.kind == "property", |row| row.child(access_badge(node.access_label(), palette))))
             .child(div().text_xs().line_height(px(16.)).text_color(rgb(palette.muted)).child(node.path.clone())
                 .when(!node.interface.is_empty(), |meta| meta.child(div().child(node.interface.clone())))
-                .when(!node.signature_label().is_empty(), |meta| meta.child(div().text_color(rgb(palette.accent)).child(node.signature_label())))
-                .when(!node.access.is_empty(), |meta| meta.child(div().child(format!("访问：{}", node.access)))))
+                .when(!node.signature_label().is_empty(), |meta| meta.child(div().text_color(rgb(palette.accent)).child(node.signature_label()))))
             .children(node.annotations.iter().map(|(k,v)| div().text_xs().child(format!("{k} = {v}"))));
         let pending = self.pending.is_some();
-        if node.kind == "property" && (node.access.is_empty() || node.access.contains("read")) {
+        if node.readable() {
             let weak = cx.weak_entity();
             let poll = if self.interval == 0 { "定时读取".to_owned() } else { format!("每 {} 秒读取", self.interval) };
             body = body.child(div().flex().flex_wrap().gap_2()
@@ -299,7 +305,7 @@ impl Render for Detail {
         }
         let method = node.kind == "method";
         let mut input = None;
-        if method || node.kind == "property" && node.access.contains("write") {
+        if method || node.writable() {
             input = Some(div().flex().flex_col().gap_2().p_2().rounded_md().border_1().border_color(rgb(palette.line))
                 .child(div().text_sm().font_semibold().child(if method { "调用参数" } else { "写入新值" }))
                 .children(self.form.as_array().into_iter().flatten().enumerate().map(|(index,arg)| {
@@ -311,7 +317,7 @@ impl Render for Detail {
                         .disabled(pending || !self.form_error.is_empty())
                         .on_click(cx.listener(move |view, _, _, cx| view.request(if method { Operation::Call } else { Operation::Write }, cx))))
                     .child(Button::new("copy-args").ghost().small().label("复制参数")
-                        .on_click(cx.listener(|view, _, _, cx| { view.commit_fields(cx); cx.write_to_clipboard(ClipboardItem::new_string(view.form.to_string())); })))));
+                        .on_click(cx.listener(|view, _, window, cx| { view.commit_fields(cx); crate::feedback::copy(view.form.to_string(), window, cx); })))));
         }
         if method { body = body.children(input.take()); }
         if !self.form_error.is_empty() { body = body.child(div().text_xs().text_color(cx.theme().danger).child(self.form_error.clone())); }

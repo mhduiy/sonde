@@ -3,9 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-echo "==> 构建 Rust 核心和 Qt 前端"
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+echo "==> 构建 Sonde（Rust / GPUI）"
+cargo build --locked --release --target-dir build
+install -m 755 build/release/sonde build/sonde
 
 echo
 echo "完成：$(pwd)/build/sonde"

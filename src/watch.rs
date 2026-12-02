@@ -216,7 +216,7 @@ impl Watch {
                     .child(div().text_xs().child(row.member.clone()))
                     .child(Editor::new(&editor).readonly(true).h((size.height - px(245.)).max(px(120.))))
                     .child(div().flex().items_center().justify_end().gap_2()
-                        .child(Button::new("copy-message").small().label("复制消息").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
+                        .child(Button::new("copy-message").small().label("复制消息").on_click(move |_, window, cx| crate::feedback::copy(copy.clone(), window, cx)))
                         .child(Button::new("filter-message").small().primary().label("加入过滤条件").disabled(filter.is_empty())
                             .on_click(move |_, window, cx| {
                                 if watcher.update(cx, |watch, cx| watch.append_filter(&filter, window, cx)).is_ok() { window.close_dialog(cx); }
@@ -226,14 +226,17 @@ impl Watch {
 }
 
 impl Render for Watch {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(cx.theme().is_dark());
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
         let watching = self.monitor.is_some();
         let expanded = self.expanded;
         let mono = cx.theme().mono_font_family.clone();
         let view = cx.weak_entity();
         div().size_full().flex().flex_col().bg(rgb(palette.canvas))
+            .rounded_bl(radii.bottom_left).rounded_br(radii.bottom_right)
             .child(pane_header("消息监听", palette)
+                .when(!expanded, |bar| bar.rounded_bl(radii.bottom_left).rounded_br(radii.bottom_right))
                 .child(Button::new("expand-watch").ghost().small().label(if expanded { "▾" } else { "▴" })
                     .on_click(cx.listener(|view, _, _, cx| view.expand(!view.expanded, cx))))
                 .child(Button::new("watch").small().label(if watching { "停止监听" } else { "开始监听" })

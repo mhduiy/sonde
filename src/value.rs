@@ -156,11 +156,11 @@ fn table_cell(border: Hsla) -> Div {
 }
 
 fn copy_button(id: &'static str, label: &'static str, text: SharedString) -> Button {
-    Button::new(id).ghost().small().label(label).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.to_string())))
+    Button::new(id).ghost().small().label(label).on_click(move |_, window, cx| crate::feedback::copy(text.to_string(), window, cx))
 }
 
 fn copy_item(label: &'static str, text: SharedString) -> PopupMenuItem {
-    PopupMenuItem::new(label).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.to_string())))
+    PopupMenuItem::new(label).on_click(move |_, window, cx| crate::feedback::copy(text.to_string(), window, cx))
 }
 
 fn image_path(value: &str) -> Option<PathBuf> {

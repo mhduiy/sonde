@@ -1,11 +1,35 @@
 mod bus;
+mod busctl;
 mod detail;
+mod feedback;
 mod view;
 mod watch;
 
 use gpui_kit::{component::{Theme, ThemeMode, TitleBar}, *};
 use serde_json::{Value, json};
 use sondecore::native::{Inspector, type_tree};
+use std::sync::{Arc, OnceLock};
+
+fn app_icon(cx: &App) -> &'static Arc<RenderImage> {
+    static ICON: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let renderer = cx.svg_renderer();
+        let svg = renderer.parse_svg(include_bytes!("../data/sonde.svg")).expect("invalid Sonde icon");
+        renderer.render_parsed(&svg, SvgSize::ExactSize(size(DevicePixels(128), DevicePixels(128))))
+            .expect("cannot rasterize Sonde icon")
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn x11_icon(cx: &App) -> Arc<image::RgbaImage> {
+    let icon = app_icon(cx);
+    let dimensions = icon.size(0);
+    let mut rgba = icon.as_bytes(0).expect("missing Sonde icon frame").to_vec();
+    // GPUI stores straight-alpha BGRA; WindowOptions::icon expects RGBA.
+    for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0, 2); }
+    Arc::new(image::RgbaImage::from_raw(dimensions.width.0 as u32, dimensions.height.0 as u32, rgba)
+        .expect("invalid Sonde icon dimensions"))
+}
 
 struct Options {
     bus: String,
@@ -53,7 +77,7 @@ fn parse() -> Result<Option<Options>, String> {
                 println!("Sonde — D-Bus 观察台\n  --bus session|system --service NAME --light|--dark --size WxH\n  --filter QUERY --demo --demo-method NAME --demo-seed VALUE\n  --force-tab image|table|json|text --expand-json --dump-tree --gpu-info\n  --screenshot PNG --screenshot-delay MS\n  --call IFACE.MEMBER --call-dest NAME --call-path PATH --call-sig SIG --call-args JSON");
                 return Ok(None);
             }
-            "--version" | "-v" => { println!("Sonde {} (GPUI)", env!("CARGO_PKG_VERSION")); return Ok(None); }
+            "--version" | "-v" => { println!("Sonde {}", env!("CARGO_PKG_VERSION")); return Ok(None); }
             "--bus" => { options.bus = value()?; if !matches!(options.bus.as_str(), "session" | "system") { return Err("总线必须为 session 或 system".into()); } }
             "--service" => options.service = Some(value()?),
             "--light" => options.theme = Some(ThemeMode::Light),
@@ -108,6 +132,7 @@ fn screenshot(options: Options, path: &str) -> Result<(), String> {
     let delay = Duration::from_millis(options.screenshot_delay);
     let window = app.update(|cx| {
         init(cx);
+        feedback::init(cx);
         open_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(options.size.0), px(options.size.1)) })),
             focus: false, show: false, ..TitleBar::window_options()
@@ -150,13 +175,18 @@ fn run() -> Result<(), String> {
     if let Some(path) = options.screenshot.clone() { return screenshot(options, &path); }
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
-        cx.activate(true);
+        feedback::init(cx);
+        cx.set_app_identity("sonde", "Sonde");
         let bounds = Bounds::centered(None, size(px(options.size.0), px(options.size.1)), cx);
-        let handle = open_window(
+        open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions { title: Some("Sonde — D-Bus 观察台".into()), ..TitleBar::title_bar_options() }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(620.), px(400.))),
+                window_decorations: Some(WindowDecorations::Client),
+                app_id: Some("sonde".into()),
+                #[cfg(target_os = "linux")]
+                icon: (cx.compositor_name() == "X11").then(|| x11_icon(cx)),
                 ..TitleBar::window_options()
             },
             cx,
@@ -170,8 +200,7 @@ fn run() -> Result<(), String> {
                 }
                 cx.new(|cx| view::Sonde::new(window, cx, options))
             },
-        ).expect("无法打开 Sonde 窗口").0;
-        let _ = handle.update(cx, |_, window, _| window.request_decorations(WindowDecorations::Client));
+        ).expect("无法打开 Sonde 窗口");
     });
     Ok(())
 }

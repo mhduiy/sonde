@@ -5,9 +5,6 @@ edition = "2021"
 rust-version = "1.81"
 description = "Sonde D-Bus engine: monitor, introspect, inspect, call"
 
-[lib]
-crate-type = ["staticlib", "rlib"]
-
 [dependencies]
 async-io = "2"
 futures-lite = "2"

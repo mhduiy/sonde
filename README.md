@@ -3,7 +3,7 @@
 > D-Bus 观察台 —— 像 d-spy 一样浏览，但要顺手得多。
 
 **Sonde**（法语"探针"）是一个 D-Bus 调试工具：左边列服务，中间展开对象树，右边读属性 / 调方法，
-底下一栏实时看消息流。界面用 DTK（Deepin Tool Kit）原生控件，浅色为主，跟随系统深浅色。
+底下一栏实时看消息流。界面使用 Rust 和 GPUI，默认跟随系统深浅色。
 
 ![界面](docs/screenshot.png)
 
@@ -57,32 +57,26 @@
 
 ## 构建与运行
 
-依赖：Qt 6.8（含 QuickControls2）、Cargo 和 Rust 1.81 或更高版本、cmake + ninja。DTK6 可选——找到 `dtk6gui`
-就用 DTK 原生样式，没装也能构建（回退 Qt 默认样式）。
+依赖：Rust / Cargo 1.100 或更高版本、`pkg-config`、`libxcb1-dev`、`libxkbcommon-dev`、
+`libxkbcommon-x11-dev`。运行需要 Wayland 或 X11 会话，以及 Vulkan 驱动。
 
 ```bash
-./build.sh          # cmake + ninja 编译 Rust 核心和 Qt 前端
+./build.sh          # 使用根目录 Cargo.lock 构建原生程序
 ./build/sonde
 ```
 
-QML 从源码目录加载（`SONDE_QML_DIR`），改完即生效，不用重编。
-
-构建使用 `rustcore/Cargo.lock` 中的固定版本。更新 Rust 依赖时，用 Cargo 1.84 或更高版本
-在 `rustcore/` 下运行 `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update`，
-并用 Cargo 和 Rust 1.81 验证更新后的锁文件。
+使用 `cargo test --locked` 运行前端测试。
 
 ### Debian 打包
 
-仓库自带 `debian/` 打包配置（native 包，版本随 `CMakeLists.txt`）：
+打包会自动下载固定版本的 Rust 到 `debian/rust-toolchain/`，不使用或升级系统 Rust，也不需要 `-d`。
+pbuilder 需要允许构建阶段联网（`USENETWORK=yes`），并能访问 `static.rust-lang.org` 和 Cargo 配置的依赖源。
 
 ```bash
-sudo apt build-dep .          # 或手动装：debhelper cmake qt6-base-dev qt6-declarative-dev libdtk6gui-dev cargo rustc
-dpkg-buildpackage -b -us -uc  # 产物 sonde_<版本>_amd64.deb 在仓库上一级目录
+dpkg-buildpackage -b -us -uc  # 产物 sonde_<版本>_<架构>.deb 在仓库上一级目录
 ```
 
-安装后二进制在 `/usr/bin/sonde`，QML 在 `/usr/share/sonde/qml`，并带桌面入口、
-hicolor 图标与 manpage。运行时 QML 查找顺序为：环境变量 `SONDE_QML_DIR` →
-源码目录（开发时）→ 安装目录。
+安装包包含 `/usr/bin/sonde`、桌面入口、hicolor 图标与 manpage。
 
 ### 命令行
 
@@ -93,7 +87,7 @@ hicolor 图标与 manpage。运行时 QML 查找顺序为：环境变量 `SONDE_
 | `--dark` / `--light` | 指定主题（默认跟随系统） |
 | `--filter <query>` | 启动时设置过滤条件并开始监听 |
 
-自检 / 截图（无显示环境可用，配 `QT_QPA_PLATFORM=offscreen`）：
+自检 / 截图（`--screenshot` 可无显示渲染）：
 
 | 参数 | 说明 |
 |---|---|
@@ -118,30 +112,19 @@ hicolor 图标与 manpage。运行时 QML 查找顺序为：环境变量 `SONDE_
 ```
 
 结果以 JSON 打到 stdout。`--call-args` 里传带 `kind` 的对象会被当成节点树直接使用
-（用来测 `a{sv}` / `v` 这类复杂类型）；`SONDE_DEBUG_CALL=1` 可把每次调用的实际参数打到 stderr。
+（用来测 `a{sv}` / `v` 这类复杂类型）。
 
 ## 架构
 
 ```
-rustcore/     Rust 引擎（zbus + zvariant，纯 Rust D-Bus 栈）
-              sig.rs   签名 ⇄ 类型树 ⇄ zvariant Value 双向转换
-              lib.rs   监控线程 + 工作线程 + C ABI
-                    ↓ 只让字符串跨越 FFI 边界（JSON 节点）
-ui/           Qt 6 + QML
-              theme      语义化调色板，浅色/深色，QSettings 持久化
-              objecttree 后台发现对象路径，拍平成可见行给 QML（不用 QAbstractItemModel）
-              bridge     Rust ↔ QML 桥、内省 XML 解析、属性读写、无界面调用
-              messagemodel 环形缓冲 + 批量插入的流式消息模型
-              qml/      三栏 + 底部监听面板，按面板拆文件
+rustcore/     Rust D-Bus 引擎（zbus + zvariant）：内省、调用、监听与类型转换
+src/          GPUI 图形界面、对象树、签名驱动表单和消息监听面板
 ```
-
-Rust 侧线程绝不直接碰 QObject，一律排队投递回 GUI 线程；监控回调按 256 条 / 80ms 批量下发。
 
 ## 已知限制
 
 - 对象和接口按服务公开的内省 XML 展示；未公开的对象不会出现在树中
 - **系统总线非 root 拿不到 `BecomeMonitor`**：自动降级为"仅监听广播信号"，界面顶部给出提示
   （进程间的方法调用与返回看不到；要全量得装 D-Bus 策略文件或提权运行）
-- 切换总线时旧监控线程的竞态：旧线程要等收到下一条消息才看到停止标志
+- 监控线程每 80 ms 检查停止信号并批量提交消息
 - 未实现：收藏夹（常用调用模板）、从消息流一键「复用为调用」、发送文件描述符（`h`）
-- 正式发布要把 QML 用 `qt_add_qml_module` + qrc 固化，现在是源码目录加载

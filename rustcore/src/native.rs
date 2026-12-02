@@ -38,6 +38,13 @@ impl Inspector {
         super::do_call(&self.0, dest, path, iface, member, sig, args)
     }
 
+    pub fn read_property(&self, dest: &str, path: &str, iface: &str, name: &str) -> Result<Value, String> {
+        let mut reply = self.call(dest, path, "org.freedesktop.DBus.Properties", "Get", "ss",
+            &serde_json::json!([{ "text": iface }, { "text": name }]))?;
+        reply.pointer_mut("/args/0/items/0/node").map(Value::take).filter(|value| !value.is_null())
+            .ok_or_else(|| "返回体不含属性值".into())
+    }
+
     pub fn introspect(&self, service: &str, path: &str) -> Result<String, String> {
         super::introspect(&self.0, service, path)
     }

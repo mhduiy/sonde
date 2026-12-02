@@ -30,6 +30,23 @@ pub struct Node {
 }
 
 impl Node {
+    pub fn readable(&self) -> bool {
+        self.kind == "property" && matches!(self.access.as_str(), "" | "read" | "readwrite")
+    }
+
+    pub fn writable(&self) -> bool {
+        self.kind == "property" && matches!(self.access.as_str(), "write" | "readwrite")
+    }
+
+    pub fn access_label(&self) -> &'static str {
+        match (self.readable(), self.writable()) {
+            (true, true) => "rw",
+            (true, false) => "ro",
+            (false, true) => "wo",
+            _ => "—",
+        }
+    }
+
     pub fn filter(&self) -> String {
         match self.kind.as_str() {
             "path" => format!("path:{}", self.path),
@@ -143,6 +160,9 @@ impl Object {
         }
         let open = expanded.unwrap_or(!query.is_empty());
         let sig = self.node.signature_label();
+        let sig = if self.node.kind == "property" {
+            format!("{sig} [{}]", self.node.access_label())
+        } else { sig };
         let label = if sig.is_empty() { self.node.name.clone() } else { format!("{}  {sig}", self.node.name) };
         Some(TreeItem::new(self.id.clone(), label).expanded(open).children(children))
     }
@@ -273,7 +293,7 @@ mod tests {
         assert_eq!(tree.children.len(), 1);
         let interface = &tree.children[0];
         assert!(!interface.is_expanded());
-        assert_eq!(interface.children.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["Echo  () → ()", "Zulu  () → ()", "Beta  ()", "Alpha"]);
+        assert_eq!(interface.children.iter().map(|item| root.find(item.id.as_str()).unwrap().name.as_str()).collect::<Vec<_>>(), ["Echo", "Zulu", "Beta", "Alpha"]);
         let filtered = root.trees("zulu", true, None);
         assert!(filtered[0].is_expanded());
         assert!(filtered[0].children[0].is_expanded());

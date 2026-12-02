@@ -10,7 +10,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder, *};
 use serde_json::Value;
 
-use crate::{Options, bus, detail::Detail, watch::{Watch, WatchEvent}};
+use crate::{Options, bus, busctl, feedback, detail::Detail, watch::{Watch, WatchEvent}};
 
 pub struct Sonde {
     bus: String,
@@ -24,6 +24,7 @@ pub struct Sonde {
     watch: Entity<Watch>,
     services_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
+    command_task: Option<Task<()>>,
     demo: Option<(String, String)>,
     services: Vec<(SharedString, bool)>,
     filtered_services: Vec<usize>,
@@ -40,6 +41,7 @@ pub struct Sonde {
 
 impl Sonde {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, options: Options) -> Self {
+        feedback::style(cx);
         let service_filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤服务"));
         let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤对象树"));
         let tree = cx.new(|cx| TreeState::new(cx));
@@ -58,7 +60,10 @@ impl Sonde {
         });
         let subscriptions = vec![
             cx.observe_window_appearance(window, |view, window, cx| {
-                if view.theme.is_none() { gpui_kit::component::Theme::sync_system_appearance(Some(window), cx); }
+                if view.theme.is_none() {
+                    gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+                    feedback::style(cx);
+                }
             }),
             cx.subscribe_in(&service_filter, window, |view, input, event, _, cx| match event {
                 InputEvent::Change => {
@@ -95,6 +100,7 @@ impl Sonde {
             watch,
             services_task: None,
             action_task: None,
+            command_task: None,
             demo: options.demo.then_some((options.demo_method, options.demo_seed)),
             services: Vec::new(),
             filtered_services: Vec::new(),
@@ -151,6 +157,7 @@ impl Sonde {
 
     fn select_service(&mut self, service: SharedString, cx: &mut Context<Self>) {
         self.action_task = None;
+        self.command_task = None;
         self.service = Some(service.clone());
         self.reveal_service = true;
         self.service_info = Value::Null;
@@ -321,6 +328,56 @@ impl Sonde {
             })
     }
 
+    fn copy_busctl(&mut self, node: bus::Node, action: BusctlAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_task = None;
+        let Some(dest) = self.service.clone() else { return };
+        if matches!(action, BusctlAction::Write) && node.readable() {
+            if !node.writable() { return; }
+            let bus = self.bus.clone();
+            let handle = window.window_handle();
+            feedback::notice("正在读取属性当前值…", window, cx);
+            self.command_task = Some(cx.spawn(async move |this, cx| {
+                let result = cx.background_spawn(async move {
+                    let value = sondecore::native::Inspector::connect(&bus)?
+                        .read_property(&dest, &node.path, &node.interface, &node.name)?;
+                    busctl::property_write(&bus, &dest, &node, &value)
+                }).await;
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        view.command_task = None;
+                        match result {
+                            Ok(command) => feedback::copy(command, window, cx),
+                            Err(error) => feedback::notice(format!("未复制写入命令：{error}"), window, cx),
+                        }
+                    });
+                });
+            }));
+            return;
+        }
+
+        let result = match action {
+            BusctlAction::Read => busctl::property_read(&self.bus, &dest, &node),
+            BusctlAction::Monitor => busctl::signal_monitor(&self.bus, &dest, &node),
+            BusctlAction::Call | BusctlAction::Write => {
+                self.detail.update(cx, |detail, cx| detail.arguments_for(&node, cx)).and_then(|args| {
+                    if matches!(action, BusctlAction::Call) {
+                        busctl::method_call(&self.bus, &dest, &node, args.as_ref())
+                    } else {
+                        let args = args.ok_or("仅写属性无法读取当前值，请先选中并填写新值")?;
+                        busctl::property_write(&self.bus, &dest, &node, args.get(0).ok_or("缺少新值")?)
+                    }
+                })
+            }
+        };
+        match result {
+            Ok(command) => {
+                feedback::copy(command, window, cx);
+                if matches!(action, BusctlAction::Write) { feedback::notice("已复制写入命令：使用当前编辑值", window, cx); }
+            }
+            Err(error) => feedback::notice(error, window, cx),
+        }
+    }
+
     fn browse_panes(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
         let view = cx.weak_entity();
@@ -361,6 +418,10 @@ impl Sonde {
                                 let item = entry.item();
                                 let (_, kind) = node_parts(&item.id);
                                 let (name, signature) = item.label.split_once("  ").unwrap_or((&item.label, ""));
+                                let (signature, access) = if kind == "property" {
+                                    signature.strip_suffix(']').and_then(|sig| sig.rsplit_once(" ["))
+                                        .map_or((signature, None), |(sig, access)| (sig, Some(access)))
+                                } else { (signature, None) };
                                 ListItem::new(index).accessibility_label(item.label.clone())
                                     .rounded_md().h(px(25.)).py_0().pl(px(7. + 15. * entry.depth() as f32))
                                     .child(div().flex().items_center().min_w_0().gap_2()
@@ -385,7 +446,8 @@ impl Sonde {
                                         .when(!signature.is_empty(), |row| row.child(
                                             div().truncate().text_size(px(11.)).font_family(mono.clone())
                                                 .text_color(rgb(palette.muted)).child(signature.to_owned())
-                                        )))
+                                        ))
+                                        .when_some(access, |row, access| row.child(access_badge(access, palette))))
                                     .on_click({
                                         let view = read.clone();
                                         let id = item.id.clone();
@@ -425,10 +487,19 @@ impl Sonde {
                                 } else { menu };
                                 let menu = if node.kind == "property" {
                                     let view = view.clone();
-                                    menu.item(PopupMenuItem::new("读取该属性").on_click(move |_, window, cx| {
+                                    menu.item(PopupMenuItem::new("读取该属性").disabled(!node.readable()).on_click(move |_, window, cx| {
                                         let _ = view.update(cx, |view, cx| view.read_property(&id, window, cx));
                                     }))
                                 } else { menu };
+                                let menu = match node.kind.as_str() {
+                                    "property" => menu.separator()
+                                        .item(busctl_menu("复制 busctl 读取命令", &node, BusctlAction::Read, view.clone()).disabled(!node.readable()))
+                                        .item(busctl_menu(if node.readable() { "复制 busctl 写入命令（当前值）" } else { "复制 busctl 写入命令（编辑值）" },
+                                            &node, BusctlAction::Write, view.clone()).disabled(!node.writable())),
+                                    "method" => menu.separator().item(busctl_menu("复制 busctl 调用命令", &node, BusctlAction::Call, view.clone())),
+                                    "signal" => menu.separator().item(busctl_menu("复制 busctl 监听命令", &node, BusctlAction::Monitor, view.clone())),
+                                    _ => menu,
+                                };
                                 if node.filter().is_empty() { return menu; }
                                 let view = view.clone();
                                 menu.item(PopupMenuItem::new("加入过滤条件").on_click(move |_, window, cx| {
@@ -492,6 +563,7 @@ impl Sonde {
     fn set_theme(&mut self, mode: Option<gpui_kit::component::ThemeMode>, window: &mut Window, cx: &mut Context<Self>) {
         self.theme = mode;
         gpui_kit::component::Theme::change(mode.unwrap_or_else(|| window.appearance().into()), Some(window), cx);
+        feedback::style(cx);
     }
 
     fn title_bar(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -500,8 +572,7 @@ impl Sonde {
         let label = if self.bus == "system" { "系统总线" } else { "会话总线" };
         TitleBar::new().h(px(49.)).pl_4().bg(rgb(palette.canvas)).border_color(rgb(palette.line))
             .child(div().flex().flex_1().min_w_0().h_full().items_center().gap_3().pr_2()
-                .child(div().flex().items_center().justify_center().size(px(27.)).rounded_md()
-                    .bg(rgb(0x285aa8)).text_color(rgb(0xffffff)).child(Icon::new(IconName::Inspector).small()))
+                .child(img(crate::app_icon(cx).clone()).size(px(27.)).flex_shrink_0())
                 .child(div().font_semibold().text_size(px(19.)).text_color(rgb(palette.ink)).child("Sonde"))
                 .child(div().text_size(px(12.)).text_color(rgb(palette.muted)).child("D-Bus 观察台"))
                 .child(div().flex_1())
@@ -536,13 +607,16 @@ impl Sonde {
 }
 
 impl Render for Sonde {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.reveal_service) && let Some(selected) = &self.service
             && let Some(index) = self.filtered_services.iter().position(|index| &self.services[*index].0 == selected) {
             self.service_scroll.scroll_to_item(index, ScrollStrategy::Top);
         }
         let palette = Palette::new(cx.theme().is_dark());
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
         div().size_full().flex().flex_col().bg(rgb(palette.canvas)).text_color(rgb(palette.ink))
+            .rounded_tl(radii.top_left).rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left).rounded_br(radii.bottom_right)
             .child(self.title_bar(palette, cx))
             .child(div().flex_1().min_h_0().overflow_hidden().child(
                 v_resizable("main")
@@ -628,20 +702,41 @@ pub(crate) fn tag(kind: &str, palette: Palette) -> Div {
         .text_color(rgb(foreground)).bg(rgb(background)).child(label)
 }
 
+pub(crate) fn access_badge(access: &str, palette: Palette) -> Div {
+    let (ink, fill) = match access {
+        "rw" => (0x0c6c62, 0xdef3ed),
+        "wo" => (0x805317, 0xfaeed9),
+        _ => (0x40597b, 0xe9eef5),
+    };
+    let (ink, fill) = if palette.dark { (fill, ink) } else { (ink, fill) };
+    div().flex_shrink_0().px_1p5().rounded(px(4.)).font_semibold().text_size(px(10.))
+        .line_height(px(16.)).text_color(rgb(ink)).bg(rgb(fill)).child(access.to_owned())
+}
+
 fn info_field(label: &'static str, value: String, palette: Palette) -> Div {
     let copy = value.clone();
     div().p_2().rounded_md().bg(rgb(palette.canvas)).border_1().border_color(rgb(palette.line))
         .child(div().flex().items_center().justify_between().text_xs().text_color(rgb(palette.muted)).child(label)
-            .child(Button::new(label).ghost().small().label("复制").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+            .child(Button::new(label).ghost().small().label("复制").on_click(move |_, window, cx| {
+                feedback::copy(copy.clone(), window, cx);
             })))
         .child(div().text_sm().child(value))
 }
 
 fn copy_menu(label: &'static str, value: impl Into<SharedString>) -> PopupMenuItem {
     let value = value.into();
-    PopupMenuItem::new(label).on_click(move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        feedback::copy(value.to_string(), window, cx);
+    })
+}
+
+#[derive(Clone, Copy)]
+enum BusctlAction { Read, Write, Call, Monitor }
+
+fn busctl_menu(label: &'static str, node: &bus::Node, action: BusctlAction, view: WeakEntity<Sonde>) -> PopupMenuItem {
+    let node = node.clone();
+    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        let _ = view.update(cx, |view, cx| view.copy_busctl(node.clone(), action, window, cx));
     })
 }
 

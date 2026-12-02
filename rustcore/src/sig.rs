@@ -1,7 +1,6 @@
 //! D-Bus 签名 ⇄ 类型树 ⇄ zvariant Value 之间的转换。
 //!
-//! 这里定义的节点 JSON 是 Rust 核心与 QML 界面之间**唯一**的数据契约，
-//! 解码（Value → JSON）和发送（JSON → Value）共用同一套形状：
+//! 解码（Value → JSON）和发送（JSON → Value）共用同一套类型树：
 //!
 //! ```json
 //! { "sig": "a{sv}", "kind": "dict", "text": "", "items": [ ... ] }

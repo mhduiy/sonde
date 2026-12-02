@@ -1,7 +1,27 @@
 #!/usr/bin/make -f
 
+CARGO_TARGET_DIR ?= debian/cargo-target
+export CARGO_TARGET_DIR
+cargo_jobs = $(or $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS))),1)
+rust_toolchain := $(CURDIR)/debian/rust-toolchain
+cargo = env PATH="$(rust_toolchain)/bin:$$PATH" RUSTC="$(rust_toolchain)/bin/rustc" "$(rust_toolchain)/bin/cargo"
+
 %:
-	dh $@ --buildsystem=cmake
+	dh $@ --buildsystem=makefile
 
 override_dh_auto_configure:
-	dh_auto_configure -- -DCMAKE_BUILD_TYPE=Release
+	python3 debian/bootstrap-rust.py "$(rust_toolchain)"
+
+override_dh_auto_build:
+	$(cargo) build --release --locked -j $(cargo_jobs)
+
+override_dh_auto_test:
+	$(cargo) test --release --locked -j $(cargo_jobs)
+
+override_dh_auto_install:
+	install -Dm755 $(CARGO_TARGET_DIR)/release/sonde debian/sonde/usr/bin/sonde
+	install -Dm644 data/sonde.desktop debian/sonde/usr/share/applications/sonde.desktop
+	install -Dm644 data/sonde.svg debian/sonde/usr/share/icons/hicolor/scalable/apps/sonde.svg
+
+override_dh_auto_clean:
+	dh_clean debian/rust-toolchain/ debian/cargo-target/
