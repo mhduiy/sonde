@@ -4,7 +4,8 @@ CARGO_TARGET_DIR ?= debian/cargo-target
 export CARGO_TARGET_DIR
 cargo_jobs = $(or $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS))),1)
 rust_toolchain := $(CURDIR)/debian/rust-toolchain
-cargo = env PATH="$(rust_toolchain)/bin:$$PATH" RUSTC="$(rust_toolchain)/bin/rustc" "$(rust_toolchain)/bin/cargo"
+cargo_home := $(CURDIR)/debian/cargo-home
+cargo = env CARGO_HOME="$(cargo_home)" PATH="$(rust_toolchain)/bin:$$PATH" RUSTC="$(rust_toolchain)/bin/rustc" "$(rust_toolchain)/bin/cargo"
 
 %:
 	dh $@ --buildsystem=makefile
@@ -24,4 +25,4 @@ override_dh_auto_install:
 	install -Dm644 data/sonde.svg debian/sonde/usr/share/icons/hicolor/scalable/apps/sonde.svg
 
 override_dh_auto_clean:
-	dh_clean debian/rust-toolchain/ debian/cargo-target/
+	dh_clean debian/rust-toolchain/ debian/cargo-target/ debian/cargo-home/
