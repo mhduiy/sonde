@@ -1,0 +1,360 @@
+#[path = "value.rs"]
+mod value;
+
+use std::{collections::HashMap, time::Duration};
+
+use gpui_kit::{*, prelude::FluentBuilder as _, component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, input::{Input, InputState}, menu::{DropdownMenu, PopupMenuItem}}};
+use serde_json::{Value, json};
+use sondecore::native::{Inspector, type_tree};
+
+use crate::{bus::Node, view::{Palette, tag}};
+
+type Path = Vec<String>;
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+pub struct Detail {
+    bus: String,
+    dest: String,
+    node: Option<Node>,
+    form: Value,
+    fields: HashMap<Path, Entity<InputState>>,
+    form_error: String,
+    error: String,
+    status: String,
+    result: Option<value::Output>,
+    tab: value::Tab,
+    forced: Option<value::Tab>,
+    expanded: bool,
+    pending: Option<Task<()>>,
+    poll: Option<Task<()>>,
+    interval: u64,
+}
+
+impl Detail {
+    pub fn new(_: &mut Window, _: &mut Context<Self>) -> Self {
+        Self {
+            bus: String::new(), dest: String::new(), node: None, form: Value::Null,
+            fields: HashMap::new(), form_error: String::new(), error: String::new(), status: String::new(),
+            result: None, tab: value::Tab::Raw, forced: None, expanded: false, pending: None, poll: None, interval: 0,
+        }
+    }
+
+    pub fn output_options(&mut self, tab: Option<String>, expanded: bool) {
+        self.forced = tab.as_deref().and_then(value::Tab::parse);
+        self.expanded = expanded;
+    }
+
+    pub fn select(&mut self, bus: &str, dest: &str, node: Option<Node>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bus == bus && self.dest == dest && self.node == node { return; }
+        self.bus = bus.into(); self.dest = dest.into(); self.node = node;
+        self.pending = None; self.poll = None; self.interval = 0;
+        self.result = None; self.error.clear(); self.status.clear(); self.form_error.clear();
+        self.fields.clear();
+        let signature = match &self.node {
+            Some(n) if n.kind == "method" => input_sig(n),
+            Some(n) if n.kind == "property" && n.access.contains("write") => n.signature.clone(),
+            _ => String::new(),
+        };
+        self.form = type_tree(&signature).unwrap_or_else(|error| { self.form_error = error; json!([]) });
+        self.sync_fields(window, cx);
+        cx.notify();
+    }
+
+    fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut leaves = Vec::new();
+        for (index, node) in self.form.as_array().into_iter().flatten().enumerate() {
+            collect_fields(node, vec![index.to_string()], &mut leaves);
+        }
+        for (path, text) in leaves {
+            self.fields.entry(path).or_insert_with(|| cx.new(|cx| InputState::new(window, cx).default_value(text)));
+        }
+    }
+
+    fn commit_fields(&mut self, cx: &App) {
+        for (path, field) in &self.fields {
+            if let Some(node) = at_mut(&mut self.form, path) && node["kind"] != "variant" {
+                node["text"] = json!(field.read(cx).value().as_str());
+            }
+        }
+    }
+
+    fn mutate_form(&mut self, path: &Path, remove: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_fields(cx);
+        let new_signature = self.fields.get(path).map(|field| field.read(cx).value());
+        let Some(node) = at_mut(&mut self.form, path) else { return };
+        let kind = node["kind"].as_str().unwrap_or("");
+        if let Some(index) = remove {
+            if let Some(items) = node["items"].as_array_mut() && index < items.len() { items.remove(index); }
+            self.fields.retain(|p, _| !p.starts_with(path));
+        } else if kind == "variant" {
+            let signature = new_signature.as_deref().unwrap_or("").trim().to_owned();
+            match type_tree(&signature) {
+                Ok(mut result) if result.as_array().is_some_and(|nodes| nodes.len() == 1) => {
+                    node["text"] = json!(signature);
+                    node["items"] = json!([{"node":result[0].take()}]);
+                    self.fields.retain(|p, _| p == path || !p.starts_with(path));
+                }
+                _ => { self.form_error = "变体需要恰好一个合法的 D-Bus 类型".into(); cx.notify(); return; }
+            }
+        } else {
+            let entry = if kind == "dict" { json!({"key":node["keyTemplate"],"val":node["valTemplate"]}) }
+            else { json!({"node":node["elemTemplate"]}) };
+            if let Some(items) = node["items"].as_array_mut() { items.push(entry); }
+        }
+        self.form_error.clear();
+        self.sync_fields(window, cx);
+        cx.notify();
+    }
+
+    pub fn read(&mut self, cx: &mut Context<Self>) { self.request(Operation::Read, cx); }
+
+    pub fn demo(&mut self, seed: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.node.as_ref().is_some_and(|node| node.kind == "property") { self.read(cx); return; }
+        if let Some(field) = self.fields.iter().filter(|(path, _)| at(&self.form, path).is_some_and(|n| n["sig"] == "s"))
+            .min_by_key(|(path, _)| *path).map(|(_, field)| field.clone()) {
+            field.update(cx, |field, cx| field.set_value(seed.to_owned(), window, cx));
+        } else if let Some(args) = self.form.as_array() {
+            if let Some(index) = args.iter().position(|n| n["kind"] == "dict" || n["kind"] == "array") {
+                self.mutate_form(&vec![index.to_string()], None, window, cx);
+                let mut strings = self.fields.iter().filter(|(path, _)| at(&self.form, path).is_some_and(|n| n["sig"] == "s"))
+                    .collect::<Vec<_>>();
+                strings.sort_by(|(a, _), (b, _)| a.cmp(b));
+                for ((_, field), text) in strings.into_iter().zip(["demo", seed]) {
+                    field.update(cx, |field, cx| field.set_value(text.to_owned(), window, cx));
+                }
+            }
+        }
+        self.request(Operation::Call, cx);
+    }
+
+    fn set_poll(&mut self, seconds: u64, cx: &mut Context<Self>) {
+        self.poll = None; self.interval = seconds;
+        if seconds > 0 {
+            self.read(cx);
+            self.poll = Some(cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_secs(seconds)).await;
+                if this.update(cx, |view, cx| view.read(cx)).is_err() { break; }
+            }));
+        }
+        cx.notify();
+    }
+
+    fn request(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        if self.pending.is_some() { return; }
+        let Some(node) = self.node.clone() else { return };
+        let readable = node.access.is_empty() || node.access.contains("read");
+        if matches!(operation, Operation::Read) && (node.kind != "property" || !readable) { return; }
+        if matches!(operation, Operation::Write) && (node.kind != "property" || !node.access.contains("write")) { return; }
+        if matches!(operation, Operation::Call | Operation::Write) && self.fields.iter().any(|(path, field)| {
+            at(&self.form, path).is_some_and(|node| node["kind"] == "variant"
+                && node["text"].as_str() != Some(field.read(cx).value().trim()))
+        }) {
+            self.error = "请先应用新的变体类型".into();
+            cx.notify();
+            return;
+        }
+        self.commit_fields(cx);
+        let form = self.form.clone();
+        let bus = self.bus.clone(); let dest = self.dest.clone();
+        self.error.clear();
+        if !matches!(operation, Operation::Read) || self.result.is_none() { self.status = "等待返回…".into(); }
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            let reply = cx.background_spawn(async move {
+                let inspector = Inspector::connect(&bus)?;
+                let read = || {
+                    let reply = inspector.call(&dest, &node.path, PROPERTIES, "Get", "ss", &json!([
+                        {"text": node.interface}, {"text": node.name}
+                    ]))?;
+                    let item = reply["args"][0]["items"][0]["node"].clone();
+                    if item.is_null() { Err("返回体不含属性值".into()) } else { Ok(vec![item]) }
+                };
+                match operation {
+                    Operation::Read => read().map(|args| (Some(args), "读取成功", String::new())),
+                    Operation::Write => {
+                        inspector.call(&dest, &node.path, PROPERTIES, "Set", "ssv", &json!([
+                            {"text":node.interface}, {"text":node.name},
+                            {"kind":"variant", "text":node.signature,"items":[{"node":form[0]}]}
+                        ]))?;
+                        if readable {
+                            match read() {
+                                Ok(args) => Ok((Some(args), "写入成功 · 已回读", String::new())),
+                                Err(error) => Ok((None, "已写入，但回读失败", error)),
+                            }
+                        } else { Ok((None, "写入成功", String::new())) }
+                    }
+                    Operation::Call => {
+                        let mut reply = inspector.call(&dest, &node.path, &node.interface, &node.name, &input_sig(&node), &form)?;
+                        let args = reply["args"].as_array_mut().map(std::mem::take).unwrap_or_default();
+                        Ok((Some(args), "调用成功", reply["note"].as_str().unwrap_or("").into()))
+                    }
+                }
+            }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.pending = None;
+                match reply {
+                    Ok((args, status, note)) => {
+                        view.status = status.into(); view.error = note;
+                        if let Some(args) = args {
+                            let result = value::Output::new(args);
+                            if view.result.is_none() || !result.available(view.tab) {
+                                view.tab = view.forced.filter(|tab| result.available(*tab)).unwrap_or_else(|| result.preferred(view.expanded));
+                            }
+                            view.result = Some(result);
+                        }
+                    }
+                    Err(error) => { view.status.clear(); view.error = error; }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn form_field(&self, value: &Value, path: Path, label: String, cx: &mut Context<Self>) -> AnyElement {
+        let kind = value["kind"].as_str().unwrap_or("");
+        let sig = value["sig"].as_str().unwrap_or("");
+        let palette = Palette::new(cx.theme().is_dark());
+        let title = format!("{label} · {sig}");
+        let id = path.join("/");
+        let mut result = div().flex().flex_col().gap_1().min_w_0();
+        if !label.is_empty() { result = result.child(div().text_xs().text_color(rgb(palette.muted)).child(title.clone())); }
+        if let Some(field) = self.fields.get(&path) {
+            result = result.child(Input::new(field).small().aria_label(title).id(SharedString::from(id.clone())));
+        }
+        let dictionary = kind == "dict";
+        let dynamic = matches!(kind, "dict" | "array");
+        let items = value["items"].as_array();
+        let scalar = |node: &Value| !matches!(node["kind"].as_str().unwrap_or(""), "array" | "dict" | "struct" | "variant");
+        let record = dictionary && scalar(&value["keyTemplate"]) && scalar(&value["valTemplate"])
+            || kind == "array" && value["elemTemplate"]["kind"] == "struct"
+                && value["elemTemplate"]["items"].as_array().is_some_and(|items| items.iter().all(|i| scalar(&i["node"])));
+        if record {
+            let headers = if dictionary { vec!["键".to_owned(), "值".to_owned()] } else {
+                (0..value["elemTemplate"]["items"].as_array().map_or(0, Vec::len)).map(|i| format!("字段 {}", i + 1)).collect()
+            };
+            result = result.child(div().flex().gap_2().px_2().children(headers.into_iter().map(|label| {
+                div().flex_1().text_xs().text_color(rgb(palette.muted)).child(label)
+            })).child(div().w(px(27.))));
+        }
+        if let Some(items) = items {
+            for (i, item) in items.iter().enumerate() {
+                let row_path = extend(&path, ["items".into(), i.to_string()]);
+                let mut row = div().flex().gap_2().min_w_0();
+                if dictionary {
+                    for (key, caption) in [("key", "键"), ("val", "值")] {
+                        row = row.child(div().flex_1().min_w_0().child(self.form_field(&item[key], extend(&row_path, [key.into()]), if record { String::new() } else { caption.into() }, cx)));
+                    }
+                } else if record {
+                    if let Some(cells) = item["node"]["items"].as_array() {
+                        for (j, cell) in cells.iter().enumerate() {
+                            row = row.child(div().flex_1().min_w_0().child(self.form_field(&cell["node"], extend(&row_path, ["node".into(), "items".into(), j.to_string(), "node".into()]), String::new(), cx)));
+                        }
+                    }
+                } else {
+                    row = row.child(div().flex_1().min_w_0().child(self.form_field(&item["node"], extend(&row_path, ["node".into()]), format!("{}", i + 1), cx)));
+                }
+                if dynamic {
+                    let path = path.clone();
+                    row = row.child(Button::new(SharedString::from(format!("{id}-remove-{i}"))).ghost().small().label("−")
+                        .on_click(cx.listener(move |view, _, window, cx| view.mutate_form(&path, Some(i), window, cx))));
+                }
+                result = result.child(row.p_1().bg(rgb(palette.canvas)).rounded_md());
+            }
+        }
+        if dynamic || kind == "variant" {
+            result = result.child(Button::new(SharedString::from(format!("{id}-add"))).small()
+                .label(if dynamic { "＋ 添加" } else { "应用变体类型" })
+                .on_click(cx.listener(move |view, _, window, cx| view.mutate_form(&path, None, window, cx))));
+        }
+        result.into_any_element()
+    }
+}
+
+impl Render for Detail {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::new(cx.theme().is_dark());
+        let mut body = div().id("detail-body").flex_1().min_h_0().overflow_y_scroll().p_3().flex().flex_col().gap_2();
+        let Some(node) = &self.node else { return body };
+        let node = node.clone();
+        body = body.child(div().flex().items_center().gap_2().child(tag(&node.kind, palette))
+            .child(div().font_semibold().text_size(px(16.)).child(node.name.clone())))
+            .child(div().text_xs().line_height(px(16.)).text_color(rgb(palette.muted)).child(node.path.clone())
+                .when(!node.interface.is_empty(), |meta| meta.child(div().child(node.interface.clone())))
+                .when(!node.signature_label().is_empty(), |meta| meta.child(div().text_color(rgb(palette.accent)).child(node.signature_label())))
+                .when(!node.access.is_empty(), |meta| meta.child(div().child(format!("访问：{}", node.access)))))
+            .children(node.annotations.iter().map(|(k,v)| div().text_xs().child(format!("{k} = {v}"))));
+        let pending = self.pending.is_some();
+        if node.kind == "property" && (node.access.is_empty() || node.access.contains("read")) {
+            let weak = cx.weak_entity();
+            let poll = if self.interval == 0 { "定时读取".to_owned() } else { format!("每 {} 秒读取", self.interval) };
+            body = body.child(div().flex().flex_wrap().gap_2()
+                .child(Button::new("read-property").primary().small().label("读取当前值").disabled(pending)
+                    .on_click(cx.listener(|view, _, _, cx| view.read(cx))))
+                .child(Button::new("poll-property").small().label(poll).dropdown_menu(move |menu, _, _| {
+                    [("关闭",0),("1 秒",1),("2 秒",2),("5 秒",5)].into_iter().fold(menu, |menu, (label, seconds)| {
+                        let weak = weak.clone();
+                        menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| { let _ = weak.update(cx, |view, cx| view.set_poll(seconds, cx)); }))
+                    })
+                })));
+        }
+        let method = node.kind == "method";
+        let mut input = None;
+        if method || node.kind == "property" && node.access.contains("write") {
+            input = Some(div().flex().flex_col().gap_2().p_2().rounded_md().border_1().border_color(rgb(palette.line))
+                .child(div().text_sm().font_semibold().child(if method { "调用参数" } else { "写入新值" }))
+                .children(self.form.as_array().into_iter().flatten().enumerate().map(|(index,arg)| {
+                    let label = if !method { "新值".into() } else { node.input.get(index).map(|(name,_)| name).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| format!("参数 {}", index + 1)) };
+                    self.form_field(arg, vec![index.to_string()], label, cx)
+                }))
+                .child(div().flex().gap_2()
+                    .child(Button::new("invoke").primary().small().label(if method { "发送调用" } else { "写入" })
+                        .disabled(pending || !self.form_error.is_empty())
+                        .on_click(cx.listener(move |view, _, _, cx| view.request(if method { Operation::Call } else { Operation::Write }, cx))))
+                    .child(Button::new("copy-args").ghost().small().label("复制参数")
+                        .on_click(cx.listener(|view, _, _, cx| { view.commit_fields(cx); cx.write_to_clipboard(ClipboardItem::new_string(view.form.to_string())); })))));
+        }
+        if method { body = body.children(input.take()); }
+        if !self.form_error.is_empty() { body = body.child(div().text_xs().text_color(cx.theme().danger).child(self.form_error.clone())); }
+        if !self.error.is_empty() { body = body.child(div().text_xs().text_color(cx.theme().danger).child(self.error.clone())); }
+        if !self.status.is_empty() { body = body.child(div().text_xs().text_color(rgb(palette.muted)).child(self.status.clone())); }
+        if let Some(output) = &self.result {
+            let mut tabs = div().flex().flex_wrap().gap_1();
+            for tab in value::Tab::ALL {
+                tabs = tabs.child(Button::new(tab.label()).small().label(tab.label()).disabled(!output.available(tab))
+                    .map(|button| if self.tab == tab { button.primary() } else { button.ghost() })
+                    .on_click(cx.listener(move |view, _, _, cx| { view.tab = tab; cx.notify(); })));
+            }
+            body = body.child(div().flex().flex_col().gap_2().child(tabs).child(output.render(self.tab, window, cx)));
+        }
+        body.children(input)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Operation { Call, Read, Write }
+
+fn input_sig(node: &Node) -> String { node.input.iter().map(|(_, sig)| sig.as_str()).collect() }
+
+fn extend<const N: usize>(path: &Path, suffix: [String; N]) -> Path { path.iter().cloned().chain(suffix).collect() }
+
+fn at<'a>(mut node: &'a Value, path: &[String]) -> Option<&'a Value> {
+    for key in path { node = if let Ok(index) = key.parse::<usize>() { node.get(index)? } else { node.get(key)? }; }
+    Some(node)
+}
+
+fn at_mut<'a>(mut node: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+    for key in path { node = if let Ok(index) = key.parse::<usize>() { node.get_mut(index)? } else { node.get_mut(key)? }; }
+    Some(node)
+}
+
+fn collect_fields(node: &Value, path: Path, fields: &mut Vec<(Path, String)>) {
+    let kind = node["kind"].as_str().unwrap_or("");
+    if !matches!(kind, "dict" | "array" | "struct") { fields.push((path.clone(), node["text"].as_str().unwrap_or("").into())); }
+    if let Some(items) = node["items"].as_array() {
+        for (index,item) in items.iter().enumerate() {
+            for key in ["node", "key", "val"] {
+                if let Some(child) = item.get(key) { collect_fields(child, extend(&path, ["items".into(), index.to_string(), key.into()]), fields); }
+            }
+        }
+    }
+}

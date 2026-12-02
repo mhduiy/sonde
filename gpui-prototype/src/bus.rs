@@ -1,0 +1,223 @@
+use std::collections::{BTreeMap, HashSet};
+
+use gpui_kit::{SharedString, component::tree::TreeItem};
+use roxmltree::{Document, ParsingOptions};
+use serde_json::{Value, json};
+use sondecore::native::Inspector;
+
+pub const DAEMON: &str = "org.freedesktop.DBus";
+pub const DAEMON_PATH: &str = "/org/freedesktop/DBus";
+
+pub fn services(bus: &str) -> Result<Vec<(SharedString, bool)>, String> {
+    let mut services = Inspector::connect(bus)?.services()?.into_iter()
+        .map(|(name, running)| (SharedString::from(name), running))
+        .collect::<Vec<_>>();
+    services.sort_by_key(|(name, _)| name.starts_with(':'));
+    Ok(services)
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Node {
+    pub path: String,
+    pub interface: String,
+    pub kind: String,
+    pub name: String,
+    pub input: Vec<(String, String)>,
+    pub output: Vec<(String, String)>,
+    pub signature: String,
+    pub access: String,
+    pub annotations: BTreeMap<String, String>,
+}
+
+impl Node {
+    pub fn filter(&self) -> String {
+        match self.kind.as_str() {
+            "path" => format!("path:{}", self.path),
+            "interface" => format!("iface:{}", self.interface),
+            "method" | "signal" => format!("iface:{} member:{}", self.interface, self.name),
+            "property" => format!("type:signal prop:{}", self.name),
+            _ => String::new(),
+        }
+    }
+
+    pub fn signature_label(&self) -> String {
+        let args = |args: &[(String, String)]| {
+            args.iter().map(|(name, sig)| if name.is_empty() { sig.clone() } else { format!("{name}: {sig}") })
+                .collect::<Vec<_>>().join(", ")
+        };
+        match self.kind.as_str() {
+            "method" => format!("({}) → ({})", args(&self.input), args(&self.output)),
+            "signal" => format!("({})", args(&self.output)),
+            _ => self.signature.clone(),
+        }
+    }
+}
+
+pub struct Object {
+    pub id: SharedString,
+    pub node: Node,
+    pub children: Vec<Object>,
+}
+
+fn path_node(path: &str) -> Object {
+    Object {
+        id: path.to_owned().into(),
+        node: Node { path: path.into(), kind: "path".into(), name: path.into(), ..Node::default() },
+        children: Vec::new(),
+    }
+}
+
+fn insert_path(parent: &mut Object, mut child: Object) {
+    let relative = child.node.path.strip_prefix(&parent.node.path).unwrap_or(&child.node.path).trim_start_matches('/');
+    if let Some((first, _)) = relative.split_once('/') {
+        let path = format!("{}/{first}", parent.node.path.trim_end_matches('/'));
+        let index = parent.children.iter().position(|item| item.id.as_str() == path).unwrap_or_else(|| {
+            parent.children.push(path_node(&path));
+            parent.children.len() - 1
+        });
+        insert_path(&mut parent.children[index], child);
+    } else if let Some(existing) = parent.children.iter_mut().find(|item| item.id == child.id) {
+        for nested in std::mem::take(&mut existing.children) {
+            if nested.node.kind == "path" { insert_path(&mut child, nested); }
+            else if !child.children.iter().any(|item| item.id == nested.id) { child.children.push(nested); }
+        }
+        *existing = child;
+    } else {
+        parent.children.push(child);
+    }
+}
+
+fn sort_tree(root: &mut Object) {
+    root.children.sort_by(|a, b| (a.node.kind != "path", &a.node.name).cmp(&(b.node.kind != "path", &b.node.name)));
+    for child in &mut root.children { sort_tree(child); }
+}
+
+impl Object {
+    pub fn find(&self, id: &str) -> Option<&Node> {
+        if self.id.as_str() == id { Some(&self.node) }
+        else { self.children.iter().find_map(|child| child.find(id)) }
+    }
+
+    pub fn matching_id(&self, name: &str) -> Option<SharedString> {
+        if self.node.name == name && matches!(self.node.kind.as_str(), "method" | "property") {
+            Some(self.id.clone())
+        } else {
+            self.children.iter().find_map(|child| child.matching_id(name))
+        }
+    }
+
+    pub fn default_id(&self, dest: &str) -> Option<SharedString> {
+        let path = format!("/{}", dest.replace('.', "/"));
+        self.find(&path).map(|_| SharedString::from(path))
+    }
+
+    pub fn tree(&self, query: &str, compact: bool, expanded: Option<bool>, dest: &str) -> Option<TreeItem> {
+        if compact && self.node.interface.starts_with("org.freedesktop.DBus.") {
+            return None;
+        }
+        let matches = query.is_empty() || self.node.name.to_ascii_lowercase().contains(query)
+            || self.node.signature.to_ascii_lowercase().contains(query);
+        let children: Vec<_> = self.children.iter().filter_map(|child| child.tree(query, compact, expanded, dest)).collect();
+        if !matches && children.is_empty() {
+            return None;
+        }
+        let open = expanded.unwrap_or(!query.is_empty() || self.node.kind == "path" || self.node.name == dest);
+        let sig = self.node.signature_label();
+        let label = if sig.is_empty() { self.node.name.clone() } else { format!("{}  {sig}", self.node.name) };
+        Some(TreeItem::new(self.id.clone(), label).expanded(open).children(children))
+    }
+
+    pub fn dump(&self, depth: usize) {
+        println!("{}{} {} | {}", "  ".repeat(depth), self.node.kind, self.id, self.node.name);
+        for child in &self.children { child.dump(depth + 1); }
+    }
+}
+
+pub fn discover(bus: &str, dest: &str) -> Result<(Value, Option<Object>), String> {
+    let conn = Inspector::connect(bus)?;
+    let info = conn.service_info(bus, dest)?;
+    let Some(owner) = info["owner"].as_str() else { return Ok((info, None)) };
+    let mut seen = HashSet::new();
+    let mut root = object(&conn, owner, "/", &mut seen, 0)?;
+    sort_tree(&mut root);
+    Ok((info, Some(root)))
+}
+
+pub fn start_service(bus: &str, dest: &str) -> Result<Value, String> {
+    Inspector::connect(bus)?.call(DAEMON, DAEMON_PATH, DAEMON, "StartServiceByName", "su", &json!([
+        {"text": dest}, {"text": "0"}
+    ]))
+}
+
+fn object(conn: &Inspector, owner: &str, path: &str, seen: &mut HashSet<String>, depth: usize) -> Result<Object, String> {
+    if seen.len() == 4000 || depth == 128 {
+        return Err("对象发现已达到上限".into());
+    }
+    seen.insert(path.to_owned());
+    let xml = conn.introspect(owner, path)?;
+    let doc = Document::parse_with_options(&xml, ParsingOptions {
+        allow_dtd: true, nodes_limit: 50_000, ..Default::default()
+    }).map_err(|error| error.to_string())?;
+    let root = doc.root_element();
+    if !root.has_tag_name("node") { return Err("内省 XML 缺少根对象".into()); }
+    parse_object(conn, owner, path, root, seen, depth)
+}
+
+fn parse_object(conn: &Inspector, owner: &str, path: &str, root: roxmltree::Node<'_, '_>, seen: &mut HashSet<String>, depth: usize) -> Result<Object, String> {
+    let mut result = path_node(path);
+    let base = format!("{}/", path.trim_end_matches('/'));
+    for child in root.children().filter(roxmltree::Node::is_element) {
+        let Some(name) = child.attribute("name") else { continue };
+        if child.has_tag_name("node") {
+            let child_path = if name.starts_with('/') { name.to_owned() } else { format!("{base}{name}") };
+            if !child_path.starts_with(&base) || child_path.len() == base.len()
+                || child_path[1..].split('/').any(|part| part.is_empty() || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                || child_path.bytes().filter(|c| *c == b'/').count() > 128 || seen.contains(&child_path) {
+                continue;
+            }
+            if seen.len() >= 4000 || depth >= 127 { return Err("对象发现已达到上限".into()); }
+            let found = if child.children().any(|item| item.is_element()) {
+                seen.insert(child_path.clone());
+                parse_object(conn, owner, &child_path, child, seen, depth + 1)
+            } else { object(conn, owner, &child_path, seen, depth + 1) };
+            let child = found.unwrap_or_else(|error| {
+                let mut child = path_node(&child_path);
+                child.node.name = format!("{child_path} — {error}");
+                child
+            });
+            insert_path(&mut result, child);
+        } else if child.has_tag_name("interface") {
+            let id = format!("{path}|{name}");
+            let members = child.children().filter_map(|member| {
+                let kind = member.tag_name().name();
+                if !matches!(kind, "method" | "signal" | "property") { return None; }
+                let name_of_member = member.attribute("name")?;
+                let mut node = Node {
+                    path: path.into(), interface: name.into(), kind: kind.into(), name: name_of_member.into(),
+                    signature: member.attribute("type").unwrap_or("").into(),
+                    access: member.attribute("access").unwrap_or("").into(), annotations: annotations(member),
+                    ..Node::default()
+                };
+                for arg in member.children().filter(|arg| arg.has_tag_name("arg")) {
+                    let Some(sig) = arg.attribute("type") else { continue };
+                    let arg_name = arg.attribute("name").unwrap_or("");
+                    let output = kind == "signal" || arg.attribute("direction") == Some("out");
+                    if output { node.output.push((arg_name.into(), sig.into())); }
+                    else { node.input.push((arg_name.into(), sig.into())); }
+                }
+                Some(Object { id: format!("{id}|{kind}|{name_of_member}").into(), node, children: Vec::new() })
+            }).collect();
+            result.children.push(Object {
+                id: id.into(), node: Node { path: path.into(), interface: name.into(), kind: "interface".into(), name: name.into(), annotations: annotations(child), ..Node::default() },
+                children: members,
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn annotations(node: roxmltree::Node<'_, '_>) -> BTreeMap<String, String> {
+    node.children().filter(|child| child.has_tag_name("annotation"))
+        .filter_map(|child| Some((child.attribute("name")?.into(), child.attribute("value")?.into())))
+        .collect()
+}

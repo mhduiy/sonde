@@ -8,6 +8,7 @@
 //! - **高频消息按批下发。** 监控线程累积到 256 条或 80ms 才回调一次，
 //!   让界面侧可以一次性 `beginInsertRows`，而不是每条消息触发一次刷新。
 
+pub mod native;
 mod sig;
 
 use std::collections::{BTreeMap, HashMap};
@@ -18,8 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_io::Timer;
+use futures_lite::{future, StreamExt};
 use serde_json::{json, Value as J};
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::blocking::{connection::Builder, fdo::DBusProxy, Proxy};
@@ -174,14 +177,14 @@ fn get_conn<'a>(
     Ok(conns.get(bus).expect("刚插入"))
 }
 
-fn list_services(c: &Connection) -> Result<String, String> {
+fn list_services(c: &Connection) -> Result<BTreeMap<String, bool>, String> {
     let proxy = DBusProxy::new(c).map_err(|e| e.to_string())?;
     let activatable = proxy.list_activatable_names().unwrap_or_default();
     let running = proxy.list_names().map_err(|e| e.to_string())?;
     let mut services = BTreeMap::new();
-    services.extend(activatable.iter().map(|name| (name.as_str(), false)));
-    services.extend(running.iter().map(|name| (name.as_str(), true)));
-    Ok(json!({"services": services}).to_string())
+    services.extend(activatable.into_iter().map(|name| (name.to_string(), false)));
+    services.extend(running.into_iter().map(|name| (name.to_string(), true)));
+    Ok(services)
 }
 
 /// 把公共名解析成唯一名。信号的 sender 是唯一名（:1.x），
@@ -331,11 +334,8 @@ fn do_call(
     member: &str,
     args_sig: &str,
     args: &J,
-) -> String {
-    let values = match sig::from_json_args(args_sig, args) {
-        Ok(v) => v,
-        Err(e) => return err_json(&e),
-    };
+) -> Result<J, String> {
+    let values = sig::from_json_args(args_sig, args)?;
 
     let reply = if values.is_empty() {
         c.call_method(Some(dest), path, Some(iface), member, &())
@@ -346,32 +346,29 @@ fn do_call(
         }
         match b.build() {
             Ok(st) => c.call_method(Some(dest), path, Some(iface), member, &st),
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return Err(e.to_string()),
         }
     };
 
-    match reply {
-        Ok(m) => {
-            let body = m.body();
-            let sig_str = body.signature().to_string();
-            match body.deserialize::<zvariant::Structure>() {
-                Ok(st) => json!({
-                    "ok": true,
-                    "signature": sig_str,
-                    "args": st.fields().iter().map(sig::encode).collect::<Vec<J>>(),
-                })
-                .to_string(),
-                Err(e) => json!({
-                    "ok": true,
-                    "signature": sig_str,
-                    "args": [],
-                    "note": format!("返回体无法解码: {e}"),
-                })
-                .to_string(),
-            }
-        }
-        Err(e) => err_json(&e.to_string()),
+    let m = reply.map_err(|e| e.to_string())?;
+    let body = m.body();
+    let sig_str = body.signature().to_string();
+    if sig_str.is_empty() {
+        return Ok(json!({ "ok": true, "signature": sig_str, "args": [] }));
     }
+    Ok(match body.deserialize::<zvariant::Structure>() {
+        Ok(st) => json!({
+            "ok": true,
+            "signature": sig_str,
+            "args": st.fields().iter().map(sig::encode).collect::<Vec<J>>(),
+        }),
+        Err(e) => json!({
+            "ok": true,
+            "signature": sig_str,
+            "args": [],
+            "note": format!("返回体无法解码: {e}"),
+        }),
+    })
 }
 
 fn worker(rx: mpsc::Receiver<Cmd>) {
@@ -391,7 +388,7 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
                     }
                     let c = &inspectors[&bus];
                     if dest.is_empty() {
-                        list_services(c)
+                        list_services(c).map(|services| json!({"services": services}).to_string())
                     } else if let Some(path) = path {
                         introspect(c, &dest, &path).map(|xml| json!({"xml": xml}).to_string())
                     } else {
@@ -421,10 +418,9 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
                 cb,
                 ctx,
             } => {
-                let out = match get_conn(&mut conns, &bus) {
-                    Ok(c) => do_call(c, &dest, &path, &iface, &member, &args_sig, &args),
-                    Err(e) => err_json(&e),
-                };
+                let out = get_conn(&mut conns, &bus)
+                    .and_then(|c| do_call(c, &dest, &path, &iface, &member, &args_sig, &args))
+                    .map(|reply| reply.to_string()).unwrap_or_else(|e| err_json(&e));
                 if let Ok(c) = CString::new(out.replace('\0', "")) {
                     let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx.0, c.as_ptr())));
                 }
@@ -435,7 +431,7 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
 
 // ---------------------------------------------------------------- 监控线程
 
-fn monitor_loop(bus: String, cb: BatchCb, ctx: Ctx, stop: Arc<AtomicBool>) {
+fn monitor_loop(bus: String, mut emit: impl FnMut(&[J]), stop: Arc<AtomicBool>) {
     let conn = if bus == "system" {
         Connection::system()
     } else {
@@ -444,7 +440,7 @@ fn monitor_loop(bus: String, cb: BatchCb, ctx: Ctx, stop: Arc<AtomicBool>) {
     let conn = match conn {
         Ok(c) => c,
         Err(e) => {
-            emit_batch(cb, ctx, &[notice("error", &format!("连接 {bus} 总线失败: {e}"))]);
+            emit(&[notice("error", &format!("连接 {bus} 总线失败: {e}"))]);
             return;
         }
     };
@@ -460,19 +456,15 @@ fn monitor_loop(bus: String, cb: BatchCb, ctx: Ctx, stop: Arc<AtomicBool>) {
         )
         .is_ok();
 
-    let mut iter = if became_monitor {
+    let iter = if became_monitor {
         MessageIterator::from(conn)
     } else {
         // 降级：只能收到广播信号。系统总线上非特权用户走的就是这条路。
-        emit_batch(
-            cb,
-            ctx,
-            &[notice(
-                "warn",
-                "无法成为总线监视器（权限不足），已降级为仅监听广播信号：\n\
-                 方法调用与返回不可见。若需系统总线全量监控，请安装 D-Bus 策略文件或提权运行。",
-            )],
-        );
+        emit(&[notice(
+            "warn",
+            "无法成为总线监视器（权限不足），已降级为仅监听广播信号：\n\
+             方法调用与返回不可见。若需系统总线全量监控，请安装 D-Bus 策略文件或提权运行。",
+        )]);
         match MessageIterator::for_match_rule(
             zbus::MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
@@ -482,30 +474,42 @@ fn monitor_loop(bus: String, cb: BatchCb, ctx: Ctx, stop: Arc<AtomicBool>) {
         ) {
             Ok(i) => i,
             Err(e) => {
-                emit_batch(cb, ctx, &[notice("error", &format!("降级监听失败: {e}"))]);
+                emit(&[notice("error", &format!("降级监听失败: {e}"))]);
                 return;
             }
         }
     };
 
     let mut buf: Vec<J> = Vec::with_capacity(256);
-    let mut last = Instant::now();
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        match iter.next() {
-            Some(Ok(m)) => buf.push(encode_message(&m)),
-            Some(Err(_)) => continue,
-            None => break,
-        }
-        if buf.len() >= 256 || last.elapsed() >= Duration::from_millis(80) {
-            emit_batch(cb, ctx, &buf);
+    let mut stream = iter.into_inner();
+    async_io::block_on(async {
+        let mut tick = Timer::interval(Duration::from_millis(80));
+        while !stop.load(Ordering::Relaxed) {
+            let received = future::or(async { tick.next().await; None }, async {
+                Some(stream.next().await)
+            }).await;
+            match received {
+                Some(Some(Ok(message))) => {
+                    buf.push(encode_message(&message));
+                    if buf.len() < 256 {
+                        continue;
+                    }
+                }
+                Some(Some(Err(error))) => {
+                    emit(&[notice("error", &format!("监听连接已关闭: {error}"))]);
+                    break;
+                }
+                Some(None) => break,
+                None if buf.is_empty() => continue,
+                None => {}
+            }
+            emit(&buf);
             buf.clear();
-            last = Instant::now();
         }
+    });
+    if !buf.is_empty() {
+        emit(&buf);
     }
-    emit_batch(cb, ctx, &buf);
 }
 
 // ---------------------------------------------------------------- C ABI
@@ -670,14 +674,14 @@ pub extern "C" fn sonde_monitor_start(
     let ctx = Ctx(ctx);
     match thread::Builder::new()
         .name("sonde-monitor".into())
-        .spawn(move || monitor_loop(bus, cb, ctx, stop))
+        .spawn(move || monitor_loop(bus, |msgs| emit_batch(cb, ctx, msgs), stop))
     {
         Ok(_) => 0,
         Err(_) => -1,
     }
 }
 
-/// 请求停止监听。监控线程会在收到下一条消息后自行退出。
+/// 请求停止监听。监控线程会在下一次批处理时退出。
 #[no_mangle]
 pub extern "C" fn sonde_monitor_stop(core: *mut SondeCore) {
     if core.is_null() {

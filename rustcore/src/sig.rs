@@ -203,6 +203,7 @@ fn type_tree_node(t: &Ty) -> J {
 
 /// 把一条消息里的 zvariant 值递归转成上面的节点 JSON。
 pub fn encode(v: &Value<'_>) -> J {
+    #[allow(unreachable_patterns)]
     match v {
         Value::Bool(x) => scalar("bool", "b", x.to_string()),
         Value::U8(x) => scalar("u8", "y", x.to_string()),
@@ -262,6 +263,8 @@ pub fn encode(v: &Value<'_>) -> J {
             n["items"] = J::Array(items);
             n
         }
+        // Portal dependencies can also enable zvariant's GVariant-only values.
+        _ => scalar("unknown", &v.value_signature().to_string(), v.to_string()),
     }
 }
 

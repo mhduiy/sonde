@@ -6,9 +6,11 @@ rust-version = "1.81"
 description = "Sonde D-Bus engine: monitor, introspect, inspect, call"
 
 [lib]
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+async-io = "2"
+futures-lite = "2"
 zbus = { version = "5.12", features = ["blocking-api"] }
 zvariant = "5.8"
 serde_json = "1"
