@@ -57,7 +57,7 @@
 
 ## 构建与运行
 
-依赖：Rust / Cargo 1.100 或更高版本、`pkg-config`、`libxcb1-dev`、`libxkbcommon-dev`、
+依赖：Rust / Cargo 1.100 或更高版本、`pkg-config`、`libfontconfig-dev`、`libxcb1-dev`、`libxkbcommon-dev`、
 `libxkbcommon-x11-dev`。运行需要 Wayland 或 X11 会话，以及 Vulkan 驱动。
 
 ```bash

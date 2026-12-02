@@ -4,6 +4,7 @@ Priority: optional
 Maintainer: Fangxun Zhao <zhaofangxun@uniontech.com>
 Build-Depends: debhelper-compat (= 13),
                pkg-config,
+               libfontconfig-dev,
                libxcb1-dev,
                libxkbcommon-dev,
                libxkbcommon-x11-dev,
