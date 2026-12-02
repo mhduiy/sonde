@@ -26,10 +26,11 @@ pub struct Sonde {
     action_task: Option<Task<()>>,
     demo: Option<(String, String)>,
     services: Vec<(SharedString, bool)>,
+    filtered_services: Vec<usize>,
     service: Option<SharedString>,
     service_status: String,
     service_filter: Entity<InputState>,
-    service_scroll: ScrollHandle,
+    service_scroll: UniformListScrollHandle,
     reveal_service: bool,
     tree: Entity<TreeState>,
     tree_status: String,
@@ -60,7 +61,10 @@ impl Sonde {
                 if view.theme.is_none() { gpui_kit::component::Theme::sync_system_appearance(Some(window), cx); }
             }),
             cx.subscribe_in(&service_filter, window, |view, input, event, _, cx| match event {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    view.filter_services(cx);
+                    view.service_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
                 InputEvent::PressEnter { .. } => {
                     let query = input.read(cx).value();
                     if let Some((name, _)) = view.services.iter().find(|(name, _)| name.as_str().eq_ignore_ascii_case(query.as_str())) {
@@ -86,17 +90,18 @@ impl Sonde {
             object: None,
             rendered_tree: Vec::new(),
             tree_filter,
-            compact: false,
+            compact: true,
             detail,
             watch,
             services_task: None,
             action_task: None,
             demo: options.demo.then_some((options.demo_method, options.demo_seed)),
             services: Vec::new(),
+            filtered_services: Vec::new(),
             service: None,
             service_status: "正在加载服务…".into(),
             service_filter,
-            service_scroll: ScrollHandle::new(),
+            service_scroll: UniformListScrollHandle::new(),
             reveal_service: false,
             tree,
             tree_status: "从左侧选择服务".into(),
@@ -121,6 +126,7 @@ impl Sonde {
                             view.services = services;
                             view.reveal_service = true;
                             view.service_status.clear();
+                            view.filter_services(cx);
                         }
                         Err(error) => view.service_status = error,
                     }
@@ -135,6 +141,7 @@ impl Sonde {
         if self.bus == bus { return; }
         self.bus = bus.into();
         self.services.clear();
+        self.filtered_services.clear();
         self.service_status = "正在加载服务…".into();
         self.watch.update(cx, |watch, cx| watch.set_bus(bus, cx));
         self.refresh_services(cx);
@@ -168,7 +175,7 @@ impl Sonde {
                             if let Some(id) = view.object.as_ref().and_then(|root| root.matching_id(name)) {
                                 view.reveal(&id, true, cx);
                             }
-                        } else { view.locate(cx); }
+                        }
                     }
                     Err(error) => view.tree_status = error,
                 }
@@ -196,8 +203,8 @@ impl Sonde {
     fn rebuild_tree(&mut self, expanded: Option<bool>, cx: &mut Context<Self>) {
         let selection = self.tree.read(cx).selected_entry().map(|entry| entry.item().id.clone());
         let query = self.tree_filter.read(cx).value().to_ascii_lowercase();
-        let items = self.object.as_ref().and_then(|root| root.tree(query.trim(), self.compact, expanded,
-            self.service.as_deref().unwrap_or(""))).into_iter().collect::<Vec<_>>();
+        let items = self.object.as_ref().and_then(|root| root.tree(query.trim(), self.compact, expanded))
+            .into_iter().collect::<Vec<_>>();
         self.rendered_tree = items;
         self.tree.update(cx, |tree, cx| {
             tree.set_items(self.rendered_tree.clone(), cx);
@@ -252,56 +259,66 @@ impl Sonde {
         self.watch.update(cx, |watch, cx| watch.append_filter(&query, window, cx));
     }
 
-    fn service_pane(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn filter_services(&mut self, cx: &mut Context<Self>) {
         let query = self.service_filter.read(cx).value().to_ascii_lowercase();
-        let rows = self.services.iter().filter(|(name, _)| query.is_empty() || name.to_ascii_lowercase().contains(&query));
-        let status = !self.service_status.is_empty();
-        let count = if query.is_empty() { self.services.len() } else { rows.clone().count() };
-        let mono = cx.theme().mono_font_family.clone();
+        self.filtered_services.clear();
+        self.filtered_services.extend(self.services.iter().enumerate().filter(|(_, (name, _))| {
+            query.is_empty() || name.to_ascii_lowercase().contains(&query)
+        }).map(|(index, _)| index));
+        self.reveal_service = true;
+        cx.notify();
+    }
+
+    fn service_pane(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.filtered_services.len();
         div().size_full().flex().flex_col().bg(rgb(palette.panel))
             .child(pane_header("服务", palette).child(count_label(count, palette)).child(div().flex_1())
                 .child(Button::new("refresh-services").ghost().small().label("刷新")
                     .on_click(cx.listener(|view, _, _, cx| view.refresh_services(cx)))))
             .child(div().px_3().py_2().child(
-                Input::new(&self.service_filter).small().cleanable(true).aria_label("过滤服务")
+                Input::new(&self.service_filter).id("service-filter").small().cleanable(true).aria_label("过滤服务")
                     .prefix(Icon::new(IconName::Search).small()),
             ))
-            .child(div().id("service-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.service_scroll).px_2()
-                .when(status, |list| {
-                    list.child(empty_message(self.service_status.clone(), palette))
-                })
-                .when(!query.is_empty() && count == 0, |list| {
-                    list.child(empty_message("没有匹配的服务", palette))
-                })
-                .children(rows.map(|(name, running)| {
-                    let selected = self.service.as_ref() == Some(name);
-                    let name = name.clone();
-                    ListItem::new(ElementId::Name(name.clone()))
-                        .rounded_md().h(px(25.)).py_0().px_2()
-                        .when(selected, |row| row.bg(rgb(palette.selection)))
-                        .accessibility_label(name.clone())
-                        .child(div().flex().items_center().gap_2().min_w_0()
-                            .child(dot(if selected { palette.accent } else if *running { palette.live } else { palette.line }))
-                            .child(div().truncate().text_size(px(11.)).font_family(mono.clone())
-                                .text_color(rgb(if selected { palette.accent } else if *running { palette.ink } else { palette.muted }))
-                                .child(name.clone())))
-                        .on_click(cx.listener({ let name = name.clone(); move |view, _, _, cx| view.select_service(name.clone(), cx) }))
-                        .context_menu({
-                            let view = cx.weak_entity();
-                            move |menu, _, _| {
-                                let open = name.clone();
-                                let filter = format!("svc:{name}");
-                                let copy = name.clone();
-                                let select = view.clone();
-                                let watch = view.clone();
-                                menu.item(PopupMenuItem::new("打开服务").on_click(move |_, _, cx| {
-                                    let _ = select.update(cx, |view, cx| view.select_service(open.clone(), cx));
-                                })).item(PopupMenuItem::new("加入过滤条件").on_click(move |_, window, cx| {
-                                    let _ = watch.update(cx, |view, cx| view.watch.update(cx, |watch, cx| watch.append_filter(&filter, window, cx)));
-                                })).item(copy_menu("复制服务名", copy))
-                            }
-                        })
-                })).into_any_element())
+            .when(!self.service_status.is_empty(), |pane| {
+                pane.child(empty_message(self.service_status.clone(), palette))
+            })
+            .child(div().flex_1().min_h_0().overflow_hidden().px_2().child(if count == 0 {
+                empty_message("没有匹配的服务", palette).into_any_element()
+            } else {
+                uniform_list("service-list", count, cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
+                    range.map(|row| view.service_row(view.filtered_services[row], palette, cx)).collect()
+                })).track_scroll(&self.service_scroll).size_full().into_any_element()
+            }))
+    }
+
+    fn service_row(&self, index: usize, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (name, running) = &self.services[index];
+        let selected = self.service.as_ref() == Some(name);
+        let name = name.clone();
+        div().id(ElementId::Name(name.clone())).test_support().role(Role::ListItem).aria_label(name.clone())
+            .w_full().rounded_md().h(px(25.)).px_2().flex().items_center().gap_2().cursor_pointer()
+            .when(selected, |row| row.bg(rgb(palette.selection)))
+            .hover(|row| row.bg(rgb(palette.hover)))
+            .child(dot(if selected { palette.accent } else if *running { palette.live } else { palette.line }))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).font_family(cx.theme().mono_font_family.clone())
+                .text_color(rgb(if selected { palette.accent } else if *running { palette.ink } else { palette.muted }))
+                .child(name.clone()))
+            .on_click(cx.listener({ let name = name.clone(); move |view, _, _, cx| view.select_service(name.clone(), cx) }))
+            .context_menu({
+                let view = cx.weak_entity();
+                move |menu, _, _| {
+                    let open = name.clone();
+                    let filter = format!("svc:{name}");
+                    let copy = name.clone();
+                    let select = view.clone();
+                    let watch = view.clone();
+                    menu.item(PopupMenuItem::new("打开服务").on_click(move |_, _, cx| {
+                        let _ = select.update(cx, |view, cx| view.select_service(open.clone(), cx));
+                    })).item(PopupMenuItem::new("加入过滤条件").on_click(move |_, window, cx| {
+                        let _ = watch.update(cx, |view, cx| view.watch.update(cx, |watch, cx| watch.append_filter(&filter, window, cx)));
+                    })).item(copy_menu("复制服务名", copy))
+                }
+            })
     }
 
     fn browse_panes(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -519,15 +536,10 @@ impl Sonde {
 }
 
 impl Render for Sonde {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.reveal_service) && let Some(selected) = &self.service {
-            let query = self.service_filter.read(cx).value().to_ascii_lowercase();
-            if let Some(index) = self.services.iter().filter(|(name, _)| query.is_empty() || name.to_ascii_lowercase().contains(&query))
-                .position(|(name, _)| name == selected) {
-                let handle = self.service_scroll.clone();
-                let status = usize::from(!self.service_status.is_empty());
-                window.on_next_frame(move |window, _| { handle.scroll_to_item(index + status); window.refresh(); });
-            }
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.reveal_service) && let Some(selected) = &self.service
+            && let Some(index) = self.filtered_services.iter().position(|index| &self.services[*index].0 == selected) {
+            self.service_scroll.scroll_to_item(index, ScrollStrategy::Top);
         }
         let palette = Palette::new(cx.theme().is_dark());
         div().size_full().flex().flex_col().bg(rgb(palette.canvas)).text_color(rgb(palette.ink))
@@ -551,6 +563,7 @@ pub(crate) struct Palette {
     pub(crate) line: u32,
     pub(crate) accent: u32,
     pub(crate) selection: u32,
+    pub(crate) hover: u32,
     pub(crate) live: u32,
     pub(crate) dark: bool,
 }
@@ -559,10 +572,10 @@ impl Palette {
     pub(crate) fn new(dark: bool) -> Self {
         if dark {
             Self { canvas: 0x202632, panel: 0x181e29, ink: 0xe3e9f3, muted: 0xaab7cc,
-                line: 0x364156, accent: 0xb5cefb, selection: 0x2c3e5d, live: 0x70c7a9, dark }
+                line: 0x364156, accent: 0xb5cefb, selection: 0x2c3e5d, hover: 0x3c5071, live: 0x70c7a9, dark }
         } else {
             Self { canvas: 0xffffff, panel: 0xf4f7fb, ink: 0x162438, muted: 0x51647c,
-                line: 0xdbe4ef, accent: 0x214f9a, selection: 0xdceaff, live: 0x20755d, dark }
+                line: 0xdbe4ef, accent: 0x214f9a, selection: 0xdceaff, hover: 0xc8daf4, live: 0x20755d, dark }
         }
     }
 }
@@ -631,3 +644,7 @@ fn copy_menu(label: &'static str, value: impl Into<SharedString>) -> PopupMenuIt
         cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
     })
 }
+
+#[cfg(test)]
+#[path = "browser_tests.rs"]
+mod tests;

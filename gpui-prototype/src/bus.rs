@@ -88,7 +88,10 @@ fn insert_path(parent: &mut Object, mut child: Object) {
 }
 
 fn sort_tree(root: &mut Object) {
-    root.children.sort_by(|a, b| (a.node.kind != "path", &a.node.name).cmp(&(b.node.kind != "path", &b.node.name)));
+    let order = |node: &Node| match node.kind.as_str() {
+        "path" => 0, "interface" => 1, "method" => 2, "signal" => 3, "property" => 4, _ => 5,
+    };
+    root.children.sort_by(|a, b| (order(&a.node), &a.node.name).cmp(&(order(&b.node), &b.node.name)));
     for child in &mut root.children { sort_tree(child); }
 }
 
@@ -111,17 +114,17 @@ impl Object {
         self.find(&path).map(|_| SharedString::from(path))
     }
 
-    pub fn tree(&self, query: &str, compact: bool, expanded: Option<bool>, dest: &str) -> Option<TreeItem> {
+    pub fn tree(&self, query: &str, compact: bool, expanded: Option<bool>) -> Option<TreeItem> {
         if compact && self.node.interface.starts_with("org.freedesktop.DBus.") {
             return None;
         }
         let matches = query.is_empty() || self.node.name.to_ascii_lowercase().contains(query)
             || self.node.signature.to_ascii_lowercase().contains(query);
-        let children: Vec<_> = self.children.iter().filter_map(|child| child.tree(query, compact, expanded, dest)).collect();
+        let children: Vec<_> = self.children.iter().filter_map(|child| child.tree(query, compact, expanded)).collect();
         if !matches && children.is_empty() {
             return None;
         }
-        let open = expanded.unwrap_or(!query.is_empty() || self.node.kind == "path" || self.node.name == dest);
+        let open = expanded.unwrap_or(!query.is_empty());
         let sig = self.node.signature_label();
         let label = if sig.is_empty() { self.node.name.clone() } else { format!("{}  {sig}", self.node.name) };
         Some(TreeItem::new(self.id.clone(), label).expanded(open).children(children))
@@ -220,4 +223,44 @@ fn annotations(node: roxmltree::Node<'_, '_>) -> BTreeMap<String, String> {
     node.children().filter(|child| child.has_tag_name("annotation"))
         .filter_map(|child| Some((child.attribute("name")?.into(), child.attribute("value")?.into())))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Node, Object, path_node, sort_tree};
+
+    #[test]
+    fn groups_members_and_only_expands_filtered_branches() {
+        let leaf = |kind: &str, name: &str| Object {
+            id: format!("/|org.example.Mixed|{kind}|{name}").into(),
+            node: Node { kind: kind.into(), name: name.into(), interface: "org.example.Mixed".into(), ..Node::default() },
+            children: Vec::new(),
+        };
+        let mut root = path_node("/");
+        root.children = vec![
+            Object {
+                id: "/|org.example.Mixed".into(),
+                node: Node { kind: "interface".into(), name: "org.example.Mixed".into(), interface: "org.example.Mixed".into(), ..Node::default() },
+                children: vec![leaf("property", "Alpha"), leaf("method", "Zulu"), leaf("signal", "Beta"), leaf("method", "Echo")],
+            },
+            Object {
+                id: "/|org.freedesktop.DBus.Peer".into(),
+                node: Node { kind: "interface".into(), name: "org.freedesktop.DBus.Peer".into(), interface: "org.freedesktop.DBus.Peer".into(), ..Node::default() },
+                children: Vec::new(),
+            },
+        ];
+        sort_tree(&mut root);
+        let tree = root.tree("", true, None).unwrap();
+        assert!(!tree.is_expanded());
+        assert_eq!(tree.children.len(), 1);
+        let interface = &tree.children[0];
+        assert!(!interface.is_expanded());
+        assert_eq!(interface.children.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["Echo  () → ()", "Zulu  () → ()", "Beta  ()", "Alpha"]);
+        let filtered = root.tree("zulu", true, None).unwrap();
+        assert!(filtered.is_expanded());
+        assert!(filtered.children[0].is_expanded());
+        assert_eq!(filtered.children[0].children[0].id.as_str(), "/|org.example.Mixed|method|Zulu");
+        let expanded = root.tree("", true, Some(true)).unwrap();
+        assert!(expanded.is_expanded() && expanded.children[0].is_expanded());
+    }
 }
