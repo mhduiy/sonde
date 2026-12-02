@@ -203,8 +203,8 @@ impl Sonde {
     fn rebuild_tree(&mut self, expanded: Option<bool>, cx: &mut Context<Self>) {
         let selection = self.tree.read(cx).selected_entry().map(|entry| entry.item().id.clone());
         let query = self.tree_filter.read(cx).value().to_ascii_lowercase();
-        let items = self.object.as_ref().and_then(|root| root.tree(query.trim(), self.compact, expanded))
-            .into_iter().collect::<Vec<_>>();
+        let items = self.object.as_ref().map(|root| root.trees(query.trim(), self.compact, expanded))
+            .unwrap_or_default();
         self.rendered_tree = items;
         self.tree.update(cx, |tree, cx| {
             tree.set_items(self.rendered_tree.clone(), cx);

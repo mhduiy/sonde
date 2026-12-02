@@ -114,13 +114,30 @@ impl Object {
         self.find(&path).map(|_| SharedString::from(path))
     }
 
-    pub fn tree(&self, query: &str, compact: bool, expanded: Option<bool>) -> Option<TreeItem> {
+    pub fn trees(&self, query: &str, compact: bool, expanded: Option<bool>) -> Vec<TreeItem> {
+        let mut items = Vec::new();
+        self.collect_paths(query, compact, expanded, &mut items);
+        items.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        items
+    }
+
+    fn collect_paths(&self, query: &str, compact: bool, expanded: Option<bool>, items: &mut Vec<TreeItem>) {
+        if let Some(item) = self.tree_item(query, compact, expanded) {
+            items.push(item);
+        }
+        for path in self.children.iter().filter(|child| child.node.kind == "path") {
+            path.collect_paths(query, compact, expanded, items);
+        }
+    }
+
+    fn tree_item(&self, query: &str, compact: bool, expanded: Option<bool>) -> Option<TreeItem> {
         if compact && self.node.interface.starts_with("org.freedesktop.DBus.") {
             return None;
         }
         let matches = query.is_empty() || self.node.name.to_ascii_lowercase().contains(query)
             || self.node.signature.to_ascii_lowercase().contains(query);
-        let children: Vec<_> = self.children.iter().filter_map(|child| child.tree(query, compact, expanded)).collect();
+        let children: Vec<_> = self.children.iter().filter(|child| child.node.kind != "path")
+            .filter_map(|child| child.tree_item(query, compact, expanded)).collect();
         if !matches && children.is_empty() {
             return None;
         }
@@ -227,7 +244,7 @@ fn annotations(node: roxmltree::Node<'_, '_>) -> BTreeMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Node, Object, path_node, sort_tree};
+    use super::{Node, Object, insert_path, path_node, sort_tree};
 
     #[test]
     fn groups_members_and_only_expands_filtered_branches() {
@@ -250,17 +267,56 @@ mod tests {
             },
         ];
         sort_tree(&mut root);
-        let tree = root.tree("", true, None).unwrap();
+        let trees = root.trees("", true, None);
+        let tree = &trees[0];
         assert!(!tree.is_expanded());
         assert_eq!(tree.children.len(), 1);
         let interface = &tree.children[0];
         assert!(!interface.is_expanded());
         assert_eq!(interface.children.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["Echo  () → ()", "Zulu  () → ()", "Beta  ()", "Alpha"]);
-        let filtered = root.tree("zulu", true, None).unwrap();
-        assert!(filtered.is_expanded());
-        assert!(filtered.children[0].is_expanded());
-        assert_eq!(filtered.children[0].children[0].id.as_str(), "/|org.example.Mixed|method|Zulu");
-        let expanded = root.tree("", true, Some(true)).unwrap();
-        assert!(expanded.is_expanded() && expanded.children[0].is_expanded());
+        let filtered = root.trees("zulu", true, None);
+        assert!(filtered[0].is_expanded());
+        assert!(filtered[0].children[0].is_expanded());
+        assert_eq!(filtered[0].children[0].children[0].id.as_str(), "/|org.example.Mixed|method|Zulu");
+        let expanded = root.trees("", true, Some(true));
+        assert!(expanded[0].is_expanded() && expanded[0].children[0].is_expanded());
+    }
+
+    #[test]
+    fn deep_objects_are_directly_visible_and_keep_member_identity() {
+        let mut root = path_node("/");
+        for path in ["/vendor/feature", "/different/instance"] {
+            let mut object = path_node(path);
+            let interface = "org.example.Actions";
+            object.children.push(Object {
+                id: format!("{path}|{interface}").into(),
+                node: Node { path: path.into(), kind: "interface".into(), name: interface.into(), interface: interface.into(), ..Node::default() },
+                children: vec![Object {
+                    id: format!("{path}|{interface}|method|Apply").into(),
+                    node: Node { path: path.into(), kind: "method".into(), name: "Apply".into(), interface: interface.into(), ..Node::default() },
+                    children: Vec::new(),
+                }],
+            });
+            insert_path(&mut root, object);
+        }
+        sort_tree(&mut root);
+        let trees = root.trees("", true, None);
+        assert_eq!(trees.iter().map(|tree| tree.id.as_str()).collect::<Vec<_>>(),
+            ["/", "/different", "/different/instance", "/vendor", "/vendor/feature"]);
+        assert!(trees.iter().all(|tree| !tree.is_expanded()));
+        assert!(trees.iter().all(|tree| tree.children.iter().all(|child| !trees.iter().any(|root| root.id == child.id))));
+
+        let filtered = root.trees("apply", true, None);
+        assert_eq!(filtered.iter().map(|tree| tree.id.as_str()).collect::<Vec<_>>(),
+            ["/different/instance", "/vendor/feature"]);
+        for tree in filtered {
+            assert!(tree.is_expanded() && tree.children[0].is_expanded());
+            let member = &tree.children[0].children[0];
+            assert_eq!(root.find(member.id.as_str()).unwrap().path, tree.id.as_str());
+        }
+
+        let by_path = root.trees("/vendor/feature", true, None);
+        assert_eq!(by_path[0].id.as_str(), "/vendor/feature");
+        assert!(root.trees("not-present", true, None).is_empty());
     }
 }
