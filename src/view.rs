@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use crate::{Options, bus, busctl, feedback, detail::Detail, watch::{Watch, WatchEvent}};
 
+const SERVICE_ROW_HEIGHT: Pixels = px(25.);
+
 pub struct Sonde {
     bus: String,
     theme: Option<gpui_kit::component::ThemeMode>,
@@ -68,6 +70,7 @@ impl Sonde {
             cx.subscribe_in(&service_filter, window, |view, input, event, _, cx| match event {
                 InputEvent::Change => {
                     view.filter_services(cx);
+                    view.reveal_service = true;
                     view.service_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 }
                 InputEvent::PressEnter { .. } => {
@@ -127,20 +130,42 @@ impl Sonde {
                 let result = cx.background_spawn(async move { bus::services(&bus) }).await;
                 if this.update(cx, |view, cx| {
                     match result {
-                        Ok(services) => {
-                            if view.services == services && view.service_status.is_empty() { return; }
-                            view.services = services;
-                            view.reveal_service = true;
-                            view.service_status.clear();
-                            view.filter_services(cx);
+                        Ok(services) => view.update_services(services, cx),
+                        Err(error) => {
+                            view.service_status = error;
+                            cx.notify();
                         }
-                        Err(error) => view.service_status = error,
                     }
-                    cx.notify();
                 }).is_err() { break; }
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
             }
         }));
+    }
+
+    fn update_services(&mut self, services: Vec<(SharedString, bool)>, cx: &mut Context<Self>) {
+        if self.services == services && self.service_status.is_empty() { return; }
+        self.reveal_service |= self.services.is_empty();
+        let scroll = self.service_scroll.0.borrow().base_handle.clone();
+        let offset = scroll.offset();
+        let top = (-offset.y / SERVICE_ROW_HEIGHT) as usize;
+        let anchor = if self.reveal_service || offset.y >= px(0.) {
+            None
+        } else {
+            self.filtered_services.get(top).map(|&index| self.services[index].0.clone())
+        };
+        self.services = services;
+        self.service_status.clear();
+        self.filter_services(cx);
+        if let Some(anchor) = anchor {
+            // Match bus::services order so a vanished anchor falls back to its next neighbor.
+            let row = self.filtered_services.partition_point(|&index| {
+                let name = &self.services[index].0;
+                (name.starts_with(':'), name.as_str()) < (anchor.starts_with(':'), anchor.as_str())
+            });
+            let row = row.min(self.filtered_services.len().saturating_sub(1));
+            let inset = offset.y + SERVICE_ROW_HEIGHT * top;
+            scroll.set_offset(point(offset.x, inset - SERVICE_ROW_HEIGHT * row));
+        }
     }
 
     fn switch_bus(&mut self, bus: &str, cx: &mut Context<Self>) {
@@ -272,7 +297,6 @@ impl Sonde {
         self.filtered_services.extend(self.services.iter().enumerate().filter(|(_, (name, _))| {
             query.is_empty() || name.to_ascii_lowercase().contains(&query)
         }).map(|(index, _)| index));
-        self.reveal_service = true;
         cx.notify();
     }
 
@@ -303,7 +327,7 @@ impl Sonde {
         let selected = self.service.as_ref() == Some(name);
         let name = name.clone();
         div().id(ElementId::Name(name.clone())).test_support().role(Role::ListItem).aria_label(name.clone())
-            .w_full().rounded_md().h(px(25.)).px_2().flex().items_center().gap_2().cursor_pointer()
+            .w_full().rounded_md().h(SERVICE_ROW_HEIGHT).px_2().flex().items_center().gap_2().cursor_pointer()
             .when(selected, |row| row.bg(rgb(palette.selection)))
             .hover(|row| row.bg(rgb(palette.hover)))
             .child(dot(if selected { palette.accent } else if *running { palette.live } else { palette.line }))
