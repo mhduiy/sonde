@@ -1,47 +1,47 @@
 use serde_json::Value;
-use sondecore::native::type_tree;
+use sondecore::{native::type_tree, remote::Endpoint};
 
 use crate::bus::Node;
 
-pub fn property_read(bus: &str, dest: &str, node: &Node) -> Result<String, String> {
+pub fn property_read(endpoint: &Endpoint, dest: &str, node: &Node) -> Result<String, String> {
     if !node.readable() { return Err("该属性不可读取".into()); }
-    command(bus, "get-property", dest, node)
+    endpoint.wrap_command(&command(&endpoint.bus, "get-property", dest, node)?)
 }
 
-pub fn property_write(bus: &str, dest: &str, node: &Node, value: &Value) -> Result<String, String> {
+pub fn property_write(endpoint: &Endpoint, dest: &str, node: &Node, value: &Value) -> Result<String, String> {
     if !node.writable() { return Err("该属性不可写入".into()); }
     let types = type_tree(&node.signature)?;
     let template = single_type(&types)?;
-    let mut command = command(bus, "set-property", dest, node)?;
+    let mut command = command(&endpoint.bus, "set-property", dest, node)?;
     argument(&mut command, &node.signature)?;
     encode(template, value, false, &mut command)?;
-    Ok(command)
+    endpoint.wrap_command(&command)
 }
 
-pub fn method_call(bus: &str, dest: &str, node: &Node, args: Option<&Value>) -> Result<String, String> {
+pub fn method_call(endpoint: &Endpoint, dest: &str, node: &Node, args: Option<&Value>) -> Result<String, String> {
     if node.kind != "method" { return Err("该节点不是方法".into()); }
     let signature = node.input.iter().map(|(_, sig)| sig.as_str()).collect::<String>();
     let types = type_tree(&signature)?;
     let templates = types.as_array().ok_or("类型树不是参数数组")?;
     let values = match args { Some(args) => args.as_array().ok_or("参数必须是数组")?, None => templates };
     if values.len() != templates.len() { return Err("参数个数与签名不一致".into()); }
-    let mut command = command(bus, "call", dest, node)?;
+    let mut command = command(&endpoint.bus, "call", dest, node)?;
     if !signature.is_empty() { argument(&mut command, &signature)?; }
     for (template, value) in templates.iter().zip(values) { encode(template, value, true, &mut command)?; }
-    Ok(command)
+    endpoint.wrap_command(&command)
 }
 
-pub fn signal_monitor(bus: &str, dest: &str, node: &Node) -> Result<String, String> {
+pub fn signal_monitor(endpoint: &Endpoint, dest: &str, node: &Node) -> Result<String, String> {
     if node.kind != "signal" { return Err("该节点不是信号".into()); }
     validate(dest, node)?;
     if [dest, &node.path, &node.interface, &node.name].iter().any(|value| value.contains(['\'', '\\'])) {
         return Err("D-Bus 匹配条件包含非法字符".into());
     }
     let rule = format!("type='signal',sender='{dest}',path='{}',interface='{}',member='{}'", node.path, node.interface, node.name);
-    let mut command = prefix(bus)?;
+    let mut command = prefix(&endpoint.bus)?;
     argument(&mut command, &format!("--match={rule}"))?;
     command.push_str(" monitor");
-    Ok(command)
+    endpoint.wrap_command(&command)
 }
 
 fn prefix(bus: &str) -> Result<String, String> {
@@ -138,6 +138,7 @@ mod tests {
     use super::{method_call, property_read, property_write, signal_monitor};
     use crate::bus::Node;
     use serde_json::json;
+    use sondecore::remote::Endpoint;
 
     fn property(access: &str, signature: &str) -> Node {
         Node { kind: "property".into(), path: "/example".into(), interface: "org.example.Test".into(), name: "Value".into(), access: access.into(), signature: signature.into(), ..Node::default() }
@@ -147,10 +148,10 @@ mod tests {
     fn property_commands_enforce_access_and_quote_current_values() {
         let read_only = property("read", "s");
         let write_only = property("write", "s");
-        assert!(property_read("session", "org.example.Test", &read_only).is_ok());
-        assert!(property_write("session", "org.example.Test", &read_only, &json!({"text":"value"})).is_err());
-        assert!(property_read("session", "org.example.Test", &write_only).is_err());
-        let command = property_write("system", "org.example.Test", &write_only, &json!({"text":"a b'$(command)"})).unwrap();
+        assert!(property_read(&Endpoint::local("session"), "org.example.Test", &read_only).is_ok());
+        assert!(property_write(&Endpoint::local("session"), "org.example.Test", &read_only, &json!({"text":"value"})).is_err());
+        assert!(property_read(&Endpoint::local("session"), "org.example.Test", &write_only).is_err());
+        let command = property_write(&Endpoint::local("system"), "org.example.Test", &write_only, &json!({"text":"a b'$(command)"})).unwrap();
         assert_eq!(command, "busctl --system set-property 'org.example.Test' '/example' 'org.example.Test' 'Value' 's' 'a b'\\''$(command)'");
     }
 
@@ -158,7 +159,7 @@ mod tests {
     fn dictionaries_and_variants_use_busctl_argument_counts() {
         let node = property("readwrite", "a{sv}");
         let value = json!({"items":[{"key":{"text":"Count"},"val":{"text":"", "items":[{"node":{"sig":"u","text":"7"}}]}}]});
-        let command = property_write("session", "org.example.Test", &node, &value).unwrap();
+        let command = property_write(&Endpoint::local("session"), "org.example.Test", &node, &value).unwrap();
         assert!(command.ends_with("'a{sv}' '1' 'Count' 'u' '7'"));
     }
 
@@ -166,10 +167,10 @@ mod tests {
     fn methods_use_calls_and_signals_use_filtered_monitors() {
         let mut node = property("", "");
         node.kind = "method".into(); node.input = vec![("count".into(), "u".into())];
-        let command = method_call("session", "org.example.Test", &node, None).unwrap();
+        let command = method_call(&Endpoint::local("session"), "org.example.Test", &node, None).unwrap();
         assert!(command.ends_with("'Value' 'u' '0'"));
         node.kind = "signal".into();
-        let command = signal_monitor("session", "org.example.Test", &node).unwrap();
+        let command = signal_monitor(&Endpoint::local("session"), "org.example.Test", &node).unwrap();
         assert!(command.starts_with("busctl --user '--match="));
         assert!(command.ends_with(" monitor"));
         assert!(command.contains("type='\\''signal'\\''"));

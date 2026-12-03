@@ -7,24 +7,30 @@ use std::time::Duration;
 
 use serde_json::Value;
 use zbus::blocking::{Connection, connection::Builder};
+use crate::remote::Endpoint;
 
-pub struct Inspector(Connection);
+pub struct Inspector(Connection, Endpoint);
+
+pub(crate) fn connection(endpoint: &Endpoint) -> Result<Connection, String> {
+    let builder = Builder::address(endpoint.address()?).map_err(|e| e.to_string())?
+        .method_timeout(Duration::from_secs(5));
+    let builder = if endpoint.remote.is_some() {
+        builder.auth_mechanism(zbus::connection::AuthMechanism::Anonymous)
+    } else { builder };
+    builder.build().map_err(|e| e.to_string())
+}
 
 impl Inspector {
-    pub fn connect(bus: &str) -> Result<Self, String> {
-        super::inspection_address(bus)
-            .and_then(Builder::address)
-            .and_then(|builder| builder.method_timeout(Duration::from_secs(5)).build())
-            .map(Self)
-            .map_err(|error| error.to_string())
+    pub fn connect(endpoint: &Endpoint) -> Result<Self, String> {
+        connection(endpoint).map(|conn| Self(conn, endpoint.clone()))
     }
 
     pub fn services(&self) -> Result<BTreeMap<String, bool>, String> {
         super::list_services(&self.0)
     }
 
-    pub fn service_info(&self, bus: &str, name: &str) -> Result<Value, String> {
-        let info = super::service_info(&self.0, bus, name)?;
+    pub fn service_info(&self, name: &str) -> Result<Value, String> {
+        let info = super::service_info(&self.0, &self.1, name)?;
         serde_json::from_str(&info).map_err(|error| error.to_string())
     }
 
@@ -58,7 +64,7 @@ pub struct Monitor(Arc<AtomicBool>);
 
 impl Monitor {
     pub fn start(
-        bus: String,
+        endpoint: Endpoint,
         mut receive: impl FnMut(&[Value]) -> bool + Send + 'static,
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -67,7 +73,7 @@ impl Monitor {
             .name("sonde-monitor".into())
             .spawn(move || {
                 super::monitor_loop(
-                    bus,
+                    endpoint,
                     |batch| {
                         if !cancelled.load(Ordering::Relaxed) && !receive(batch) {
                             cancelled.store(true, Ordering::Relaxed);

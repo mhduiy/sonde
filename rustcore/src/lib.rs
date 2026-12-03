@@ -1,6 +1,7 @@
 //! Sonde 的 D-Bus 引擎。监控和方法调用使用独立连接。
 
 pub mod native;
+pub mod remote;
 mod sig;
 
 use std::collections::{BTreeMap, HashMap};
@@ -58,7 +59,6 @@ fn notice(level: &str, text: &str) -> J {
         "serial": 0,
         "member": text,
         "signature": "",
-        "timestamp_us": now_us(),
         "args": [],
     })
 }
@@ -74,23 +74,14 @@ fn list_services(c: &Connection) -> Result<BTreeMap<String, bool>, String> {
 }
 const BUS_NAME: &str = "org.freedesktop.DBus";
 
-fn inspection_address(bus: &str) -> zbus::Result<zbus::Address> {
-    if bus == "system" {
-        zbus::Address::system()
-    } else {
-        zbus::Address::session()
-    }
-}
-
-fn service_info(c: &Connection, bus: &str, dest: &str) -> Result<String, String> {
+fn service_info(c: &Connection, endpoint: &remote::Endpoint, dest: &str) -> Result<String, String> {
     let proxy = DBusProxy::new(c).map_err(|e| e.to_string())?;
     let name = BusName::try_from(dest).map_err(|e| e.to_string())?;
-    let address = inspection_address(bus).ok();
     let activatable = proxy.list_activatable_names().ok().map(|names| {
         names.iter().any(|name| name.as_str() == dest)
     });
     let mut info = json!({
-        "address": address.as_ref().map(ToString::to_string),
+        "address": endpoint.display_address(),
         "activatable": activatable,
     });
     let owner = match proxy.get_name_owner(name) {
@@ -116,11 +107,15 @@ fn service_info(c: &Connection, bus: &str, dest: &str) -> Result<String, String>
     info["pid"] = json!(pid);
     info["uid"] = json!(uid);
 
-    if matches!(
-        address.as_ref().map(|a| a.transport()),
-        Some(zbus::address::Transport::Unix(_))
-    ) {
-        if let Some(pid) = pid.filter(|pid| *pid > 0) {
+    if let Some(pid) = pid.filter(|pid| *pid > 0) {
+        if let Some(session) = &endpoint.remote {
+            if let Ok([exe, comm, command]) = session.process_info(pid) {
+                let process = std::path::Path::new(&exe).file_name().and_then(|name| name.to_str()).unwrap_or(&comm);
+                for (key, value) in [("process", process), ("executable", &exe), ("command", &command)] {
+                    if !value.is_empty() { info[key] = json!(value); }
+                }
+            }
+        } else {
             let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
             let exe = std::fs::read_link(proc.join("exe")).ok();
             let process = exe
@@ -232,16 +227,11 @@ fn do_call(
     })
 }
 
-fn monitor_loop(bus: String, mut emit: impl FnMut(&[J]), stop: Arc<AtomicBool>) {
-    let conn = if bus == "system" {
-        Connection::system()
-    } else {
-        Connection::session()
-    };
-    let conn = match conn {
-        Ok(c) => c,
+fn monitor_loop(endpoint: remote::Endpoint, mut emit: impl FnMut(&[J]), stop: Arc<AtomicBool>) {
+    let conn = match native::connection(&endpoint) {
+        Ok(conn) => conn,
         Err(e) => {
-            emit(&[notice("error", &format!("连接 {bus} 总线失败: {e}"))]);
+            emit(&[notice("error", &format!("连接总线失败: {e}"))]);
             return;
         }
     };

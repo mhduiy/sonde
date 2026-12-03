@@ -3,6 +3,7 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 use gpui_kit::{*, prelude::FluentBuilder as _, component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, button::{Button, ButtonVariants as _}, input::{Editor, EditorState, Input, InputEvent, InputState}}};
 use serde_json::Value;
 use sondecore::native::{Inspector, Monitor};
+use sondecore::remote::Endpoint;
 
 use crate::view::{Palette, dot, empty_message, pane_header, tag};
 
@@ -12,7 +13,7 @@ pub enum WatchEvent { Jump(SharedString), Layout }
 impl EventEmitter<WatchEvent> for Watch {}
 
 pub struct Watch {
-    bus: String,
+    endpoint: Endpoint,
     filter: Entity<InputState>,
     terms: Vec<Term>,
     query: String,
@@ -29,6 +30,7 @@ pub struct Watch {
     scroll: UniformListScrollHandle,
     status: SharedString,
     _filter: Subscription,
+    generation: u64,
 }
 
 impl Watch {
@@ -37,20 +39,22 @@ impl Watch {
         let subscription = cx.subscribe_in(&filter, window, |view, filter, event, _, cx| {
             if matches!(event, InputEvent::Change) { view.apply_filter(filter.read(cx).value().as_str(), cx); }
         });
-        Self { bus: "session".into(), filter, terms: Vec::new(), query: String::new(), resolve: None,
+        Self { endpoint: Endpoint::local("session"), filter, terms: Vec::new(), query: String::new(), resolve: None,
             expanded: false, paused: false, monitor: None, receive: None, rows: VecDeque::new(),
             pending: VecDeque::new(),
             visible: VecDeque::new(), first: 0, total: 0, scroll: UniformListScrollHandle::new(),
-            status: "未监听".into(), _filter: subscription }
+            status: "未监听".into(), generation: 0, _filter: subscription }
     }
 
     pub fn expanded(&self) -> bool { self.expanded }
 
-    pub fn set_bus(&mut self, bus: &str, cx: &mut Context<Self>) {
-        if self.bus == bus { return; }
+    pub fn set_endpoint(&mut self, endpoint: &Endpoint, cx: &mut Context<Self>) {
+        if &self.endpoint == endpoint { return; }
         let restart = self.monitor.is_some();
         self.stop(cx);
-        self.bus = bus.into();
+        self.endpoint = endpoint.clone();
+        self.generation = self.generation.wrapping_add(1);
+        self.resolve = None;
         self.clear(cx);
         let query = std::mem::take(&mut self.query);
         self.apply_filter(&query, cx);
@@ -85,14 +89,16 @@ impl Watch {
         }).collect();
         self.refilter(cx);
         if !names.is_empty() {
-            let bus = self.bus.clone();
+            let endpoint = self.endpoint.clone();
+            let generation = self.generation;
             self.resolve = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(200)).await;
                 let owners = cx.background_spawn(async move {
-                    let Ok(bus) = Inspector::connect(&bus) else { return Vec::new() };
+                    let Ok(bus) = Inspector::connect(&endpoint) else { return Vec::new() };
                     names.into_iter().filter_map(|(i, name)| Some((i, bus.owner(&name).ok()?.to_lowercase()))).collect::<Vec<_>>()
                 }).await;
                 let _ = this.update(cx, |view, cx| {
+                    if view.generation != generation { return; }
                     for (i, owner) in owners { view.terms[i].owner = Some(owner); }
                     view.refilter(cx);
                 });
@@ -119,7 +125,8 @@ impl Watch {
         self.expand(true, cx);
         self.paused = false;
         let (sender, receiver) = async_channel::bounded(8);
-        match Monitor::start(self.bus.clone(), move |batch| {
+        let generation = self.generation;
+        match Monitor::start(self.endpoint.clone(), move |batch| {
             let rows = batch.iter().map(|value| if value["type"] == "notice" {
                 Err(SharedString::from(field(value, "member").to_owned()))
             } else { Ok(Arc::new(Row::new(value))) }).collect::<Vec<_>>();
@@ -130,9 +137,12 @@ impl Watch {
                 self.status = "监听中".into();
                 self.receive = Some(cx.spawn(async move |this, cx| {
                     while let Ok(batch) = receiver.recv().await {
-                        if this.update(cx, |view, cx| view.push(batch, cx)).is_err() { return; }
+                        if this.update(cx, |view, cx| {
+                            if view.generation == generation { view.push(batch, cx); }
+                        }).is_err() { return; }
                     }
                     let _ = this.update(cx, |view, cx| {
+                        if view.generation != generation { return; }
                         view.monitor = None;
                         if view.status == "监听中" { view.status = "监听连接已关闭".into(); }
                         cx.notify();
@@ -144,7 +154,7 @@ impl Watch {
         cx.notify();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.monitor = None;
         self.receive = None;
         self.resume();
@@ -152,7 +162,7 @@ impl Watch {
         cx.notify();
     }
 
-    fn clear(&mut self, cx: &mut Context<Self>) {
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.rows.clear(); self.visible.clear(); self.pending.clear(); self.first = 0; self.total = 0;
         cx.notify();
     }

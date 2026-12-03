@@ -9,13 +9,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 use serde_json::Value;
+use sondecore::remote::Endpoint;
 
-use crate::{Options, bus, busctl, feedback, detail::Detail, watch::{Watch, WatchEvent}};
+use crate::{Options, bus, busctl, feedback, remote::{RemoteForm, RemoteEvent}, detail::Detail, watch::{Watch, WatchEvent}};
 
 const SERVICE_ROW_HEIGHT: Pixels = px(25.);
 
 pub struct Sonde {
-    bus: String,
+    endpoint: Endpoint,
+    remote_form: Entity<RemoteForm>,
+    connection_generation: u64,
+    selection_generation: u64,
     theme: Option<gpui_kit::component::ThemeMode>,
     service_info: Value,
     object: Option<bus::Object>,
@@ -48,10 +52,11 @@ impl Sonde {
         let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤对象树"));
         let tree = cx.new(|cx| TreeState::new(cx));
         let detail = cx.new(|cx| Detail::new(window, cx));
+        let remote_form = cx.new(|cx| RemoteForm::new(window, cx));
         detail.update(cx, |detail, _| detail.output_options(options.force_tab.clone(), options.expand_json));
         let watch = cx.new(|cx| Watch::new(window, cx));
         watch.update(cx, |watch, cx| {
-            watch.set_bus(&options.bus, cx);
+            watch.set_endpoint(&Endpoint::local(&options.bus), cx);
             if let Some(filter) = &options.filter {
                 watch.set_filter(filter, window, cx);
                 watch.start(cx);
@@ -89,10 +94,22 @@ impl Sonde {
                 WatchEvent::Jump(name) => view.select_service(name.clone(), cx),
                 WatchEvent::Layout => cx.notify(),
             }),
+            cx.subscribe(&remote_form, |view, _, event, cx| {
+                let endpoint = match event {
+                    RemoteEvent::Connected(session) => Endpoint { bus: view.endpoint.bus.clone(), remote: Some(session.clone()) },
+                    RemoteEvent::Disconnected => Endpoint::local(&view.endpoint.bus),
+                };
+                if let Some(session) = &view.endpoint.remote { session.disconnect(); }
+                view.change_endpoint(endpoint, cx);
+            }),
+            cx.observe(&remote_form, |_, _, cx| cx.notify()),
         ];
         let initial = options.service.or_else(|| options.demo.then(|| bus::DAEMON.into()));
         let mut view = Self {
-            bus: options.bus,
+            endpoint: Endpoint::local(&options.bus),
+            remote_form,
+            connection_generation: 0,
+            selection_generation: 0,
             theme: options.theme,
             service_info: Value::Null,
             object: None,
@@ -123,20 +140,30 @@ impl Sonde {
     }
 
     fn refresh_services(&mut self, cx: &mut Context<Self>) {
-        let bus = self.bus.clone();
+        let endpoint = self.endpoint.clone();
+        let generation = self.connection_generation;
         self.services_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                let bus = bus.clone();
-                let result = cx.background_spawn(async move { bus::services(&bus) }).await;
-                if this.update(cx, |view, cx| {
-                    match result {
-                        Ok(services) => view.update_services(services, cx),
-                        Err(error) => {
-                            view.service_status = error;
-                            cx.notify();
+                let target = endpoint.clone();
+                let result = cx.background_spawn(async move { bus::services(&target) }).await;
+                let disconnected = this.update(cx, |view, cx| {
+                    if view.connection_generation != generation { return true; }
+                    let disconnected = view.endpoint.remote.as_ref().is_some_and(|session| !session.is_connected());
+                    if disconnected {
+                        view.clear_browser(cx);
+                        view.watch.update(cx, |watch, cx| { watch.stop(cx); watch.clear(cx); });
+                        view.tree_status = "远程连接已断开".into();
+                        view.service_status = result.err().unwrap_or_else(|| "远程连接已断开，请重新连接".into());
+                        cx.notify();
+                    } else {
+                        match result {
+                            Ok(services) => view.update_services(services, cx),
+                            Err(error) => { view.service_status = error; cx.notify(); }
                         }
                     }
-                }).is_err() { break; }
+                    disconnected
+                }).unwrap_or(true);
+                if disconnected { break; }
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
             }
         }));
@@ -169,20 +196,45 @@ impl Sonde {
     }
 
     fn switch_bus(&mut self, bus: &str, cx: &mut Context<Self>) {
-        if self.bus == bus { return; }
-        self.bus = bus.into();
+        if self.endpoint.bus == bus { return; }
+        self.change_endpoint(self.endpoint.with_bus(bus), cx);
+    }
+
+    fn change_endpoint(&mut self, endpoint: Endpoint, cx: &mut Context<Self>) {
+        self.connection_generation = self.connection_generation.wrapping_add(1);
+        self.services_task = None;
+        self.endpoint = endpoint;
+        self.watch.update(cx, |watch, cx| watch.set_endpoint(&self.endpoint, cx));
+        self.clear_browser(cx);
+        self.service_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.service_status = "正在加载服务…".into();
+        self.tree_status = "从左侧选择服务".into();
+        self.refresh_services(cx);
+        cx.notify();
+    }
+
+    fn clear_browser(&mut self, cx: &mut Context<Self>) {
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        self.load_tree = None;
+        self.action_task = None;
+        self.command_task = None;
+        self.service = None;
+        self.service_info = Value::Null;
+        self.object = None;
+        self.rendered_tree.clear();
         self.services.clear();
         self.filtered_services.clear();
-        self.service_status = "正在加载服务…".into();
-        self.watch.update(cx, |watch, cx| watch.set_bus(bus, cx));
-        self.refresh_services(cx);
-        if let Some(name) = self.service.clone() { self.select_service(name, cx); }
-        cx.notify();
+        self.reveal_service = false;
+        self.demo = None;
+        self.tree.update(cx, |tree, cx| { tree.set_items(Vec::new(), cx); tree.set_selected_index(None, cx); });
+        self.detail.update(cx, |detail, cx| detail.clear(cx));
     }
 
     fn select_service(&mut self, service: SharedString, cx: &mut Context<Self>) {
         self.action_task = None;
         self.command_task = None;
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        let generation = self.selection_generation;
         self.service = Some(service.clone());
         self.reveal_service = true;
         self.service_info = Value::Null;
@@ -190,10 +242,11 @@ impl Sonde {
         self.rendered_tree.clear();
         self.tree_status = "正在发现对象路径…".into();
         self.tree.update(cx, |state, cx| state.set_items(Vec::new(), cx));
-        let bus = self.bus.clone();
+        let endpoint = self.endpoint.clone();
         self.load_tree = Some(cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { bus::discover(&bus, &service) }).await;
+            let result = cx.background_spawn(async move { bus::discover(&endpoint, &service) }).await;
             let _ = this.update(cx, |view, cx| {
+                if view.selection_generation != generation { return; }
                 match result {
                     Ok((info, root)) => {
                         view.tree_status = if root.is_none() {
@@ -219,14 +272,18 @@ impl Sonde {
 
     fn start_service(&mut self, cx: &mut Context<Self>) {
         let Some(dest) = self.service.clone() else { return };
-        let bus = self.bus.clone();
+        let endpoint = self.endpoint.clone();
+        let generation = self.selection_generation;
         self.tree_status = "正在启动服务…".into();
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let name = dest.clone();
-            let result = cx.background_spawn(async move { bus::start_service(&bus, &name) }).await;
-            let _ = this.update(cx, |view, cx| match result {
-                Ok(_) => { view.select_service(dest, cx); view.refresh_services(cx); }
-                Err(error) => { view.tree_status = error; view.action_task = None; cx.notify(); }
+            let result = cx.background_spawn(async move { bus::start_service(&endpoint, &name) }).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.selection_generation != generation { return; }
+                match result {
+                    Ok(_) => { view.select_service(dest, cx); view.refresh_services(cx); }
+                    Err(error) => { view.tree_status = error; view.action_task = None; cx.notify(); }
+                }
             });
         }));
         cx.notify();
@@ -280,7 +337,7 @@ impl Sonde {
             self.demo.take().map(|(_, seed)| seed)
         } else { None };
         self.detail.update(cx, |detail, cx| {
-            detail.select(&self.bus, dest, node, window, cx);
+            detail.select(&self.endpoint, dest, node, window, cx);
             if let Some(seed) = run_demo { detail.demo(&seed, window, cx); }
         });
         cx.notify();
@@ -357,17 +414,19 @@ impl Sonde {
         let Some(dest) = self.service.clone() else { return };
         if matches!(action, BusctlAction::Write) && node.readable() {
             if !node.writable() { return; }
-            let bus = self.bus.clone();
+            let endpoint = self.endpoint.clone();
+            let generation = self.selection_generation;
             let handle = window.window_handle();
             feedback::notice("正在读取属性当前值…", window, cx);
             self.command_task = Some(cx.spawn(async move |this, cx| {
                 let result = cx.background_spawn(async move {
-                    let value = sondecore::native::Inspector::connect(&bus)?
+                    let value = sondecore::native::Inspector::connect(&endpoint)?
                         .read_property(&dest, &node.path, &node.interface, &node.name)?;
-                    busctl::property_write(&bus, &dest, &node, &value)
+                    busctl::property_write(&endpoint, &dest, &node, &value)
                 }).await;
                 let _ = handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |view, cx| {
+                        if view.selection_generation != generation { return; }
                         view.command_task = None;
                         match result {
                             Ok(command) => feedback::copy(command, window, cx),
@@ -380,15 +439,15 @@ impl Sonde {
         }
 
         let result = match action {
-            BusctlAction::Read => busctl::property_read(&self.bus, &dest, &node),
-            BusctlAction::Monitor => busctl::signal_monitor(&self.bus, &dest, &node),
+            BusctlAction::Read => busctl::property_read(&self.endpoint, &dest, &node),
+            BusctlAction::Monitor => busctl::signal_monitor(&self.endpoint, &dest, &node),
             BusctlAction::Call | BusctlAction::Write => {
                 self.detail.update(cx, |detail, cx| detail.arguments_for(&node, cx)).and_then(|args| {
                     if matches!(action, BusctlAction::Call) {
-                        busctl::method_call(&self.bus, &dest, &node, args.as_ref())
+                        busctl::method_call(&self.endpoint, &dest, &node, args.as_ref())
                     } else {
                         let args = args.ok_or("仅写属性无法读取当前值，请先选中并填写新值")?;
-                        busctl::property_write(&self.bus, &dest, &node, args.get(0).ok_or("缺少新值")?)
+                        busctl::property_write(&self.endpoint, &dest, &node, args.get(0).ok_or("缺少新值")?)
                     }
                 })
             }
@@ -593,13 +652,28 @@ impl Sonde {
     fn title_bar(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let settings = view.clone();
-        let label = if self.bus == "system" { "系统总线" } else { "会话总线" };
+        let label = if self.endpoint.bus == "system" { "系统总线" } else { "会话总线" };
         TitleBar::new().h(px(49.)).pl_4().bg(rgb(palette.canvas)).border_color(rgb(palette.line))
             .child(div().flex().flex_1().min_w_0().h_full().items_center().gap_3().pr_2()
                 .child(img(crate::app_icon(cx).clone()).size(px(27.)).flex_shrink_0())
                 .child(div().font_semibold().text_size(px(19.)).text_color(rgb(palette.ink)).child("Sonde"))
                 .child(div().text_size(px(12.)).text_color(rgb(palette.muted)).child("D-Bus 观察台"))
                 .child(div().flex_1())
+                .child(Button::new("remote-connect").small().label(self.endpoint.label())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.remote_form.update(cx, |form, cx| form.open(view.endpoint.remote.clone(), window, cx));
+                        cx.notify();
+                    })))
+                .when_some(self.endpoint.remote.clone(), |bar, session| {
+                    bar.child(div().text_xs().text_color(rgb(if session.is_connected() { palette.live } else { palette.muted }))
+                        .child(if session.is_connected() { "已连接" } else { "已断开" }))
+                        .child(Button::new("remote-disconnect").ghost().small().label("断开")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if let Some(session) = &view.endpoint.remote { session.disconnect(); }
+                                view.remote_form.update(cx, |form, cx| form.cancel(window, cx));
+                                view.change_endpoint(Endpoint::local(&view.endpoint.bus), cx);
+                            })))
+                })
                 .child(Button::new("bus-select").small().label(label).dropdown_menu(move |menu, _, _| {
                     let item = |bus: &'static str, text| {
                         let view = view.clone();
@@ -638,17 +712,27 @@ impl Render for Sonde {
         }
         let palette = Palette::new(cx.theme().is_dark());
         let radii = gpui_kit::component::window_corner_radii(window, cx);
-        div().size_full().flex().flex_col().bg(rgb(palette.canvas)).text_color(rgb(palette.ink))
+        div().relative().size_full().flex().flex_col().bg(rgb(palette.canvas)).text_color(rgb(palette.ink))
             .rounded_tl(radii.top_left).rounded_tr(radii.top_right)
             .rounded_bl(radii.bottom_left).rounded_br(radii.bottom_right)
             .child(self.title_bar(palette, cx))
-            .child(div().flex_1().min_h_0().overflow_hidden().child(
-                v_resizable("main")
-                    .child(resizable_panel().size_range(px(150.)..Pixels::MAX).child(self.browse_panes(palette, cx)))
-                    .child(resizable_panel().size(px(278.)).size_range(px(140.)..Pixels::MAX).fixed()
-                        .visible(self.watch.read(cx).expanded()).child(self.watch.clone())),
+            .when(self.remote_form.read(cx).visible(), |root| root.child(
+                div().flex_1().min_h_0().overflow_hidden().child(self.remote_form.clone())
             ))
-            .when(!self.watch.read(cx).expanded(), |root| root.child(div().h(px(44.)).flex_shrink_0().child(self.watch.clone())))
+            .when(!self.remote_form.read(cx).visible(), |root| root
+                .child(div().flex_1().min_h_0().overflow_hidden().child(
+                    v_resizable("main")
+                        .child(resizable_panel().size_range(px(150.)..Pixels::MAX).child(self.browse_panes(palette, cx)))
+                        .child(resizable_panel().size(px(278.)).size_range(px(140.)..Pixels::MAX).fixed()
+                            .visible(self.watch.read(cx).expanded()).child(self.watch.clone())),
+                ))
+                .when(!self.watch.read(cx).expanded(), |root| root.child(div().h(px(44.)).flex_shrink_0().child(self.watch.clone()))))
+    }
+}
+
+impl Drop for Sonde {
+    fn drop(&mut self) {
+        if let Some(session) = &self.endpoint.remote { session.disconnect(); }
     }
 }
 
@@ -767,3 +851,7 @@ fn busctl_menu(label: &'static str, node: &bus::Node, action: BusctlAction, view
 #[cfg(test)]
 #[path = "browser_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "remote_tests.rs"]
+mod remote_tests;

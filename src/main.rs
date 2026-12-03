@@ -1,6 +1,7 @@
 mod bus;
 mod busctl;
 mod detail;
+mod remote;
 mod feedback;
 mod view;
 mod watch;
@@ -8,6 +9,7 @@ mod watch;
 use gpui_kit::{component::{Theme, ThemeMode, TitleBar}, *};
 use serde_json::{Value, json};
 use sondecore::native::{Inspector, type_tree};
+use sondecore::remote::Endpoint;
 use std::sync::{Arc, OnceLock};
 
 fn app_icon(cx: &App) -> &'static Arc<RenderImage> {
@@ -119,7 +121,7 @@ fn cli_call(options: &Options, method: &str) -> Result<Value, String> {
         if value.get("kind").is_some() { *node = value; }
         else { node["text"] = json!(value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())); }
     }
-    Inspector::connect(&options.bus)?.call(&options.call_dest, &options.call_path, iface, member, &options.call_sig, &args)
+    Inspector::connect(&Endpoint::local(&options.bus))?.call(&options.call_dest, &options.call_path, iface, member, &options.call_sig, &args)
 }
 
 fn screenshot(options: Options, path: &str) -> Result<(), String> {
@@ -158,6 +160,9 @@ fn screenshot(options: Options, path: &str) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
+    if sondecore::remote::is_askpass() {
+        return sondecore::remote::askpass();
+    }
     let Some(options) = parse()? else { return Ok(()) };
     if let Some(method) = &options.call {
         let result = cli_call(&options, method).unwrap_or_else(|error| json!({"ok": false, "error": error}));
@@ -166,7 +171,7 @@ fn run() -> Result<(), String> {
     }
     if options.dump_tree {
         let service = options.service.as_deref().unwrap_or(bus::DAEMON);
-        let (info, root) = bus::discover(&options.bus, service)?;
+        let (info, root) = bus::discover(&Endpoint::local(&options.bus), service)?;
         let root = root.ok_or_else(|| info["error"].as_str().unwrap_or("此服务没有可展示的对象").to_owned())?;
         println!("focusId = {}", root.default_id(service).as_deref().unwrap_or(""));
         root.dump(0);

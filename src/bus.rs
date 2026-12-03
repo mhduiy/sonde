@@ -4,12 +4,13 @@ use gpui_kit::{SharedString, component::tree::TreeItem};
 use roxmltree::{Document, ParsingOptions};
 use serde_json::{Value, json};
 use sondecore::native::Inspector;
+use sondecore::remote::Endpoint;
 
 pub const DAEMON: &str = "org.freedesktop.DBus";
 pub const DAEMON_PATH: &str = "/org/freedesktop/DBus";
 
-pub fn services(bus: &str) -> Result<Vec<(SharedString, bool)>, String> {
-    let mut services = Inspector::connect(bus)?.services()?.into_iter()
+pub fn services(endpoint: &Endpoint) -> Result<Vec<(SharedString, bool)>, String> {
+    let mut services = Inspector::connect(endpoint)?.services()?.into_iter()
         .map(|(name, running)| (SharedString::from(name), running))
         .collect::<Vec<_>>();
     services.sort_by_key(|(name, _)| name.starts_with(':'));
@@ -173,9 +174,9 @@ impl Object {
     }
 }
 
-pub fn discover(bus: &str, dest: &str) -> Result<(Value, Option<Object>), String> {
-    let conn = Inspector::connect(bus)?;
-    let info = conn.service_info(bus, dest)?;
+pub fn discover(endpoint: &Endpoint, dest: &str) -> Result<(Value, Option<Object>), String> {
+    let conn = Inspector::connect(endpoint)?;
+    let info = conn.service_info(dest)?;
     let Some(owner) = info["owner"].as_str() else { return Ok((info, None)) };
     let mut seen = HashSet::new();
     let mut root = object(&conn, owner, "/", &mut seen, 0)?;
@@ -183,8 +184,8 @@ pub fn discover(bus: &str, dest: &str) -> Result<(Value, Option<Object>), String
     Ok((info, Some(root)))
 }
 
-pub fn start_service(bus: &str, dest: &str) -> Result<Value, String> {
-    Inspector::connect(bus)?.call(DAEMON, DAEMON_PATH, DAEMON, "StartServiceByName", "su", &json!([
+pub fn start_service(endpoint: &Endpoint, dest: &str) -> Result<Value, String> {
+    Inspector::connect(endpoint)?.call(DAEMON, DAEMON_PATH, DAEMON, "StartServiceByName", "su", &json!([
         {"text": dest}, {"text": "0"}
     ]))
 }

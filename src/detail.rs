@@ -6,6 +6,7 @@ use std::{collections::HashMap, time::Duration};
 use gpui_kit::{*, prelude::FluentBuilder as _, component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, input::{Input, InputState}, menu::{DropdownMenu, PopupMenuItem}}};
 use serde_json::{Value, json};
 use sondecore::native::{Inspector, type_tree};
+use sondecore::remote::Endpoint;
 
 use crate::{bus::Node, view::{Palette, access_badge, tag}};
 
@@ -13,7 +14,7 @@ type Path = Vec<String>;
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 pub struct Detail {
-    bus: String,
+    endpoint: Endpoint,
     dest: String,
     node: Option<Node>,
     form: Value,
@@ -28,14 +29,16 @@ pub struct Detail {
     pending: Option<Task<()>>,
     poll: Option<Task<()>>,
     interval: u64,
+    generation: u64,
 }
 
 impl Detail {
     pub fn new(_: &mut Window, _: &mut Context<Self>) -> Self {
         Self {
-            bus: String::new(), dest: String::new(), node: None, form: Value::Null,
+            endpoint: Endpoint::local("session"), dest: String::new(), node: None, form: Value::Null,
             fields: HashMap::new(), form_error: String::new(), error: String::new(), status: String::new(),
             result: None, tab: value::Tab::Raw, forced: None, expanded: false, pending: None, poll: None, interval: 0,
+            generation: 0,
         }
     }
 
@@ -44,12 +47,25 @@ impl Detail {
         self.expanded = expanded;
     }
 
-    pub fn select(&mut self, bus: &str, dest: &str, node: Option<Node>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bus == bus && self.dest == dest && self.node == node { return; }
-        self.bus = bus.into(); self.dest = dest.into(); self.node = node;
-        self.pending = None; self.poll = None; self.interval = 0;
-        self.result = None; self.error.clear(); self.status.clear(); self.form_error.clear();
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = None;
+        self.poll = None;
+        self.interval = 0;
+        self.node = None;
+        self.dest.clear();
+        self.result = None;
+        self.error.clear();
+        self.status.clear();
+        self.form_error.clear();
         self.fields.clear();
+        self.form = Value::Null;
+        cx.notify();
+    }
+    pub fn select(&mut self, endpoint: &Endpoint, dest: &str, node: Option<Node>, window: &mut Window, cx: &mut Context<Self>) {
+        if &self.endpoint == endpoint && self.dest == dest && self.node == node { return; }
+        self.clear(cx);
+        self.endpoint = endpoint.clone(); self.dest = dest.into(); self.node = node;
         let signature = match &self.node {
             Some(n) if n.kind == "method" => input_sig(n),
             Some(n) if n.writable() => n.signature.clone(),
@@ -166,12 +182,14 @@ impl Detail {
         }
         self.commit_fields(cx);
         let form = self.form.clone();
-        let bus = self.bus.clone(); let dest = self.dest.clone();
+        let endpoint = self.endpoint.clone(); let dest = self.dest.clone();
+        let remote = endpoint.remote.is_some();
+        let generation = self.generation;
         self.error.clear();
         if !matches!(operation, Operation::Read) || self.result.is_none() { self.status = "等待返回…".into(); }
         self.pending = Some(cx.spawn(async move |this, cx| {
             let reply = cx.background_spawn(async move {
-                let inspector = Inspector::connect(&bus)?;
+                let inspector = Inspector::connect(&endpoint)?;
                 let read = || inspector.read_property(&dest, &node.path, &node.interface, &node.name)
                     .map(|value| vec![value]);
                 match operation {
@@ -196,12 +214,13 @@ impl Detail {
                 }
             }).await;
             let _ = this.update(cx, |view, cx| {
+                if view.generation != generation { return; }
                 view.pending = None;
                 match reply {
                     Ok((args, status, note)) => {
                         view.status = status.into(); view.error = note;
                         if let Some(args) = args {
-                            let result = value::Output::new(args);
+                            let result = value::Output::new(args, !remote);
                             if view.result.is_none() || !result.available(view.tab) {
                                 view.tab = view.forced.filter(|tab| result.available(*tab)).unwrap_or_else(|| result.preferred(view.expanded));
                             }

@@ -2,7 +2,7 @@
 name = "sondecore"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.81"
+rust-version = "1.89"
 description = "Sonde D-Bus engine: monitor, introspect, inspect, call"
 
 [dependencies]
@@ -11,6 +11,10 @@ futures-lite = "2"
 zbus = { version = "5.12", features = ["blocking-api"] }
 zvariant = "5.8"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+secret-service = { version = "5.1", features = ["rt-async-io-crypto-rust"] }
+tempfile = "3"
+zeroize = "1"
 
 [profile.release]
 opt-level = 2

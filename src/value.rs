@@ -30,10 +30,10 @@ struct Table {
 }
 
 impl Output {
-    pub fn new(mut args: Vec<Value>) -> Self {
+    pub fn new(mut args: Vec<Value>, local_files: bool) -> Self {
         let data = if args.len() == 1 { plain(&args.pop().unwrap()) } else { Value::Array(args.iter().map(plain).collect()) };
         let plain_raw = match &data { Value::String(s) => s.clone(), _ => serde_json::to_string_pretty(&data).unwrap_or_default() };
-        let image = data.as_str().and_then(image_path);
+        let image = if local_files { data.as_str().and_then(image_path) } else { None };
         let structure = if let Some(s) = data.as_str() { serde_json::from_str::<Value>(s).ok().filter(|v| v.is_object() || v.is_array()) }
             else if data.is_object() || data.is_array() { Some(data) } else { None };
         let json = structure.as_ref().and_then(|v| serde_json::to_string_pretty(v).ok()).map(SharedString::from);
@@ -196,5 +196,24 @@ pub fn plain(node: &Value) -> Value {
         "bool" => Value::Bool(text == "true"),
         "u8" | "u16" | "u32" | "u64" | "i16" | "i32" | "i64" | "f64" => serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.into())),
         _ => Value::String(text.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Output, Tab};
+
+    #[test]
+    fn remote_image_paths_never_preview_local_files() {
+        let path = std::env::temp_dir().join(format!("sonde-output-{}.png", std::process::id()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let args = vec![serde_json::json!({"kind": "str", "text": path.to_str().unwrap()})];
+        let local = Output::new(args.clone(), true);
+        let remote = Output::new(args, false);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        assert!(local.available(Tab::Image));
+        assert!(!remote.available(Tab::Image));
+        assert!(remote.available(Tab::Raw));
     }
 }
