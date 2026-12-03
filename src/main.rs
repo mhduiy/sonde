@@ -1,3 +1,4 @@
+mod authorization;
 mod bus;
 mod busctl;
 mod detail;
@@ -121,7 +122,7 @@ fn cli_call(options: &Options, method: &str) -> Result<Value, String> {
         if value.get("kind").is_some() { *node = value; }
         else { node["text"] = json!(value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())); }
     }
-    Inspector::connect(&Endpoint::local(&options.bus))?.call(&options.call_dest, &options.call_path, iface, member, &options.call_sig, &args)
+    Inspector::connect_for_user_call(&Endpoint::local(&options.bus))?.call(&options.call_dest, &options.call_path, iface, member, &options.call_sig, &args)
 }
 
 fn screenshot(options: Options, path: &str) -> Result<(), String> {
@@ -160,6 +161,9 @@ fn screenshot(options: Options, path: &str) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
+    if std::env::args().nth(1).as_deref() == Some(authorization::COMMAND) {
+        return authorization::helper();
+    }
     if sondecore::remote::is_askpass() {
         return sondecore::remote::askpass();
     }

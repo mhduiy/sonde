@@ -21,6 +21,7 @@ pub struct Detail {
     fields: HashMap<Path, Entity<InputState>>,
     form_error: String,
     error: String,
+    denied_call: Option<FailedCall>,
     status: String,
     result: Option<value::Output>,
     tab: value::Tab,
@@ -39,6 +40,7 @@ impl Detail {
             fields: HashMap::new(), form_error: String::new(), error: String::new(), status: String::new(),
             result: None, tab: value::Tab::Raw, forced: None, expanded: false, pending: None, poll: None, interval: 0,
             generation: 0,
+            denied_call: None,
         }
     }
 
@@ -56,6 +58,7 @@ impl Detail {
         self.dest.clear();
         self.result = None;
         self.error.clear();
+        self.denied_call = None;
         self.status.clear();
         self.form_error.clear();
         self.fields.clear();
@@ -160,54 +163,84 @@ impl Detail {
     fn set_poll(&mut self, seconds: u64, cx: &mut Context<Self>) {
         self.poll = None; self.interval = seconds;
         if seconds > 0 {
-            self.read(cx);
+            self.send_request(Operation::Read, None, false, cx);
             self.poll = Some(cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(Duration::from_secs(seconds)).await;
-                if this.update(cx, |view, cx| view.read(cx)).is_err() { break; }
+                if this.update(cx, |view, cx| view.send_request(Operation::Read, None, false, cx)).is_err() { break; }
             }));
         }
         cx.notify();
     }
 
     fn request(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        self.send_request(operation, None, true, cx);
+    }
+
+    fn retry_authorized(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() { return; }
+        if let Some(failed) = self.denied_call.take() {
+            self.send_request(failed.operation, Some(failed.form), true, cx);
+        }
+    }
+
+    fn send_request(&mut self, operation: Operation, authorized_form: Option<Value>, user_requested: bool, cx: &mut Context<Self>) {
         if self.pending.is_some() { return; }
         let Some(node) = self.node.clone() else { return };
         let readable = node.readable();
         if matches!(operation, Operation::Read) && !readable { return; }
         if matches!(operation, Operation::Write) && !node.writable() { return; }
-        if matches!(operation, Operation::Call | Operation::Write) && let Err(error) = self.validate_variants(cx) {
-            self.error = error;
-            cx.notify();
-            return;
-        }
-        self.commit_fields(cx);
-        let form = self.form.clone();
+        let authorized = authorized_form.is_some();
+        let form = if let Some(form) = authorized_form { form } else {
+            self.denied_call = None;
+            if matches!(operation, Operation::Call | Operation::Write) && let Err(error) = self.validate_variants(cx) {
+                self.error = error;
+                cx.notify();
+                return;
+            }
+            self.commit_fields(cx);
+            self.form.clone()
+        };
+        let mut retry_form = Some(form.clone());
         let endpoint = self.endpoint.clone(); let dest = self.dest.clone();
         let remote = endpoint.remote.is_some();
         let generation = self.generation;
         self.error.clear();
-        if !matches!(operation, Operation::Read) || self.result.is_none() { self.status = "等待返回…".into(); }
+        if authorized { self.status = "等待系统授权…".into(); }
+        else if !matches!(operation, Operation::Read) || self.result.is_none() { self.status = "等待返回…".into(); }
         self.pending = Some(cx.spawn(async move |this, cx| {
             let reply = cx.background_spawn(async move {
-                let inspector = Inspector::connect(&endpoint)?;
-                let read = || inspector.read_property(&dest, &node.path, &node.interface, &node.name)
-                    .map(|value| vec![value]);
+                let inspector = if authorized { None }
+                    else if user_requested { Some(Inspector::connect_for_user_call(&endpoint)?) }
+                    else { Some(Inspector::connect(&endpoint)?) };
+                let call = |iface: &str, member: &str, sig: &str, args: &Value| match &inspector {
+                    Some(inspector) => inspector.call(&dest, &node.path, iface, member, sig, args),
+                    None => crate::authorization::call(&dest, &node.path, iface, member, sig, args),
+                };
+                let read = || -> Result<Vec<Value>, String> {
+                    let mut reply = call(PROPERTIES, "Get", "ss", &json!([{"text":node.interface}, {"text":node.name}]))?;
+                    reply.pointer_mut("/args/0/items/0/node").map(Value::take).filter(|value| !value.is_null())
+                        .map(|value| vec![value]).ok_or_else(|| "返回体不含属性值".into())
+                };
                 match operation {
                     Operation::Read => read().map(|args| (Some(args), "读取成功", String::new())),
                     Operation::Write => {
-                        inspector.call(&dest, &node.path, PROPERTIES, "Set", "ssv", &json!([
+                        call(PROPERTIES, "Set", "ssv", &json!([
                             {"text":node.interface}, {"text":node.name},
                             {"kind":"variant", "text":node.signature,"items":[{"node":form[0]}]}
                         ]))?;
                         if readable {
-                            match read() {
-                                Ok(args) => Ok((Some(args), "写入成功 · 已回读", String::new())),
+                            let readback = match &inspector {
+                                Some(inspector) => inspector.read_property(&dest, &node.path, &node.interface, &node.name),
+                                None => Inspector::connect(&endpoint).and_then(|inspector| inspector.read_property(&dest, &node.path, &node.interface, &node.name)),
+                            };
+                            match readback {
+                                Ok(value) => Ok((Some(vec![value]), "写入成功 · 已回读", String::new())),
                                 Err(error) => Ok((None, "已写入，但回读失败", error)),
                             }
                         } else { Ok((None, "写入成功", String::new())) }
                     }
                     Operation::Call => {
-                        let mut reply = inspector.call(&dest, &node.path, &node.interface, &node.name, &input_sig(&node), &form)?;
+                        let mut reply = call(&node.interface, &node.name, &input_sig(&node), &form)?;
                         let args = reply["args"].as_array_mut().map(std::mem::take).unwrap_or_default();
                         Ok((Some(args), "调用成功", reply["note"].as_str().unwrap_or("").into()))
                     }
@@ -227,7 +260,15 @@ impl Detail {
                             view.result = Some(result);
                         }
                     }
-                    Err(error) => { view.status.clear(); view.error = error; }
+                    Err(error) => {
+                        view.status.clear();
+                        if authorized || crate::authorization::applicable(&view.endpoint, &error) {
+                            view.poll = None;
+                            view.interval = 0;
+                            view.denied_call = retry_form.take().map(|form| FailedCall { operation, form });
+                        }
+                        view.error = error;
+                    }
                 }
                 cx.notify();
             });
@@ -341,6 +382,16 @@ impl Render for Detail {
         if method { body = body.children(input.take()); }
         if !self.form_error.is_empty() { body = body.child(div().text_xs().text_color(cx.theme().danger).child(self.form_error.clone())); }
         if !self.error.is_empty() { body = body.child(div().text_xs().text_color(cx.theme().danger).child(self.error.clone())); }
+        if let Some(failed) = &self.denied_call {
+            let label = match failed.operation {
+                Operation::Call => "授权后重试调用",
+                Operation::Read => "授权后重试读取",
+                Operation::Write => "授权后重试写入",
+            };
+            body = body.child(Button::new("authorize-call").small().label(label).disabled(pending)
+                .tooltip("只对刚才失败的操作授权，使用当时的参数")
+                .on_click(cx.listener(|view, _, _, cx| view.retry_authorized(cx))));
+        }
         if !self.status.is_empty() { body = body.child(div().text_xs().text_color(rgb(palette.muted)).child(self.status.clone())); }
         if let Some(output) = &self.result {
             let mut tabs = div().flex().flex_wrap().gap_1();
@@ -357,6 +408,8 @@ impl Render for Detail {
 
 #[derive(Clone, Copy)]
 enum Operation { Call, Read, Write }
+
+struct FailedCall { operation: Operation, form: Value }
 
 fn input_sig(node: &Node) -> String { node.input.iter().map(|(_, sig)| sig.as_str()).collect() }
 

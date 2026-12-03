@@ -25,7 +25,8 @@ Depends: ${shlibs:Depends},
          libwayland-client0,
          libwayland-cursor0
 Recommends: mesa-vulkan-drivers | vulkan-icd,
-            openssh-client
+            openssh-client,
+            pkexec | policykit-1
 Description: D-Bus inspection and debugging tool
  Sonde is a graphical D-Bus observer.  It browses services, object
  paths, interfaces, methods, signals and properties; reads and writes

@@ -41,6 +41,8 @@ pub struct Sonde {
     reveal_service: bool,
     tree: Entity<TreeState>,
     tree_status: String,
+    denied_root: bool,
+    tree_auth_error: String,
     load_tree: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -131,6 +133,8 @@ impl Sonde {
             reveal_service: false,
             tree,
             tree_status: "从左侧选择服务".into(),
+            denied_root: false,
+            tree_auth_error: String::new(),
             load_tree: None,
             _subscriptions: subscriptions,
         };
@@ -222,6 +226,8 @@ impl Sonde {
         self.service_info = Value::Null;
         self.object = None;
         self.rendered_tree.clear();
+        self.denied_root = false;
+        self.tree_auth_error.clear();
         self.services.clear();
         self.filtered_services.clear();
         self.reveal_service = false;
@@ -240,6 +246,8 @@ impl Sonde {
         self.service_info = Value::Null;
         self.object = None;
         self.rendered_tree.clear();
+        self.denied_root = false;
+        self.tree_auth_error.clear();
         self.tree_status = "正在发现对象路径…".into();
         self.tree.update(cx, |state, cx| state.set_items(Vec::new(), cx));
         let endpoint = self.endpoint.clone();
@@ -262,7 +270,44 @@ impl Sonde {
                             }
                         }
                     }
-                    Err(error) => view.tree_status = error,
+                    Err(error) => {
+                        view.denied_root = crate::authorization::applicable(&view.endpoint, &error);
+                        view.tree_status = error;
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn authorize_path(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.action_task.is_some() { return; }
+        let denied = if path == "/" && self.object.is_none() { self.denied_root }
+            else { self.object.as_ref().and_then(|root| root.find(&path))
+                .and_then(|node| node.introspection_error.as_deref())
+                .is_some_and(|error| crate::authorization::applicable(&self.endpoint, error)) };
+        if !denied || self.endpoint.remote.is_some() || self.endpoint.bus != "system" { return; }
+        let Some(service) = self.service.clone() else { return };
+        let endpoint = self.endpoint.clone();
+        let generation = self.selection_generation;
+        self.tree_auth_error.clear();
+        self.action_task = Some(cx.spawn(async move |this, cx| {
+            let requested = path.clone();
+            let result = cx.background_spawn(async move { bus::discover_authorized_path(&endpoint, &service, &requested) }).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.selection_generation != generation { return; }
+                view.action_task = None;
+                match result {
+                    Ok(root) => {
+                        if let Some(tree) = &mut view.object { tree.replace_path(&path, root); }
+                        else { view.object = Some(root); }
+                        view.denied_root = false;
+                        view.tree_status.clear();
+                        view.rebuild_tree(None, cx);
+                        view.reveal(&path.into(), false, cx);
+                    }
+                    Err(error) => view.tree_auth_error = error,
                 }
                 cx.notify();
             });
@@ -271,18 +316,35 @@ impl Sonde {
     }
 
     fn start_service(&mut self, cx: &mut Context<Self>) {
+        if self.action_task.is_some() { return; }
         let Some(dest) = self.service.clone() else { return };
+        self.start_service_request(dest, false, cx);
+    }
+
+    fn start_service_request(&mut self, dest: SharedString, authorized: bool, cx: &mut Context<Self>) {
+        if self.action_task.is_some() { return; }
+        if authorized && !crate::authorization::applicable(&self.endpoint, &self.tree_status) { return; }
         let endpoint = self.endpoint.clone();
         let generation = self.selection_generation;
-        self.tree_status = "正在启动服务…".into();
+        if !authorized { self.tree_status = "正在启动服务…".into(); }
+        self.tree_auth_error.clear();
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let name = dest.clone();
-            let result = cx.background_spawn(async move { bus::start_service(&endpoint, &name) }).await;
+            let result = cx.background_spawn(async move {
+                if authorized {
+                    crate::authorization::call(bus::DAEMON, bus::DAEMON_PATH, bus::DAEMON, "StartServiceByName", "su",
+                        &serde_json::json!([{"text": name.as_str()}, {"text": "0"}]))
+                } else { bus::start_service(&endpoint, &name) }
+            }).await;
             let _ = this.update(cx, |view, cx| {
                 if view.selection_generation != generation { return; }
                 match result {
                     Ok(_) => { view.select_service(dest, cx); view.refresh_services(cx); }
-                    Err(error) => { view.tree_status = error; view.action_task = None; cx.notify(); }
+                    Err(error) => {
+                        if authorized { view.tree_auth_error = error; } else { view.tree_status = error; }
+                        view.action_task = None;
+                        cx.notify();
+                    }
                 }
             });
         }));
@@ -468,6 +530,7 @@ impl Sonde {
         let menu = view.clone();
         let can_start = self.service_info["activatable"].as_bool() == Some(true)
             && self.service_info["owner"].is_null();
+        let can_authorize_start = can_start && crate::authorization::applicable(&self.endpoint, &self.tree_status);
         h_resizable("browse")
             .child(resizable_panel().size(px(284.)).size_range(px(170.)..Pixels::MAX).fixed()
                 .child(self.service_pane(palette, cx)))
@@ -493,6 +556,7 @@ impl Sonde {
                                     .item(action("全部折叠", |view, cx| view.rebuild_tree(Some(false), cx)))
                                     .item(action("重新内省", |view, cx| { if let Some(name) = view.service.clone() { view.select_service(name, cx); } }))
                             })))
+                    .when(!self.tree_auth_error.is_empty(), |pane| pane.child(empty_message(self.tree_auth_error.clone(), palette)))
                     .child(div().flex_1().min_h_0().overflow_hidden().px_2().pt_1().child(
                         if self.tree_status.is_empty() && self.rendered_tree.is_empty() {
                             empty_message("没有匹配的对象或接口", palette).into_any_element()
@@ -553,6 +617,14 @@ impl Sonde {
                                 let id = entry.item().id.clone();
                                 let node = view.upgrade().and_then(|view| view.read(cx).object.as_ref()?.find(id.as_str()).cloned());
                                 let Some(node) = node else { return menu };
+                                let menu = if node.introspection_error.as_deref().is_some_and(|error|
+                                    view.upgrade().is_some_and(|view| crate::authorization::applicable(&view.read(cx).endpoint, error))) {
+                                    let view = view.clone();
+                                    let path = node.path.clone();
+                                    menu.item(PopupMenuItem::new("授权后查看此对象").on_click(move |_, _, cx| {
+                                        let _ = view.update(cx, |view, cx| view.authorize_path(path.clone(), cx));
+                                    }))
+                                } else { menu };
                                 let menu = menu.item(copy_menu("复制名称", node.name.clone()))
                                     .item(copy_menu("复制路径", node.path.clone()));
                                 let menu = if !node.signature_label().is_empty() {
@@ -591,7 +663,19 @@ impl Sonde {
                             }).into_any_element()
                         } else {
                             div().child(empty_message(self.tree_status.clone(), palette))
-                                .when(can_start, |pane| pane.child(div().px_4().child(
+                                .when(self.denied_root, |pane| pane.child(div().px_4().child(
+                                    Button::new("authorize-introspection").small().label("授权后查看对象")
+                                        .disabled(self.action_task.is_some())
+                                        .on_click(cx.listener(|view, _, _, cx| view.authorize_path("/".into(), cx))),
+                                )))
+                                .when(can_authorize_start, |pane| pane.child(div().px_4().child(
+                                    Button::new("authorize-start").small().label("授权后启动服务")
+                                        .disabled(self.action_task.is_some())
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            if let Some(dest) = view.service.clone() { view.start_service_request(dest, true, cx); }
+                                        })),
+                                )))
+                                .when(!can_authorize_start && can_start, |pane| pane.child(div().px_4().child(
                                     Button::new("start-service").primary().small().label("启动服务")
                                         .disabled(self.action_task.is_some())
                                         .on_click(cx.listener(|view, _, _, cx| view.start_service(cx))),

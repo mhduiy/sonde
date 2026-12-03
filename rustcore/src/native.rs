@@ -9,11 +9,19 @@ use serde_json::Value;
 use zbus::blocking::{Connection, connection::Builder};
 use crate::remote::Endpoint;
 
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+// A service may wait for the user to complete its own authorization dialog.
+const USER_CALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 pub struct Inspector(Connection, Endpoint);
 
 pub(crate) fn connection(endpoint: &Endpoint) -> Result<Connection, String> {
+    connect_with_timeout(endpoint, PROBE_TIMEOUT)
+}
+
+fn connect_with_timeout(endpoint: &Endpoint, timeout: Duration) -> Result<Connection, String> {
     let builder = Builder::address(endpoint.address()?).map_err(|e| e.to_string())?
-        .method_timeout(Duration::from_secs(5));
+        .method_timeout(timeout);
     let builder = if endpoint.remote.is_some() {
         builder.auth_mechanism(zbus::connection::AuthMechanism::Anonymous)
     } else { builder };
@@ -23,6 +31,17 @@ pub(crate) fn connection(endpoint: &Endpoint) -> Result<Connection, String> {
 impl Inspector {
     pub fn connect(endpoint: &Endpoint) -> Result<Self, String> {
         connection(endpoint).map(|conn| Self(conn, endpoint.clone()))
+    }
+
+    pub fn connect_for_user_call(endpoint: &Endpoint) -> Result<Self, String> {
+        connect_with_timeout(endpoint, USER_CALL_TIMEOUT).map(|conn| Self(conn, endpoint.clone()))
+    }
+
+    pub fn call_system_once(dest: &str, path: &str, iface: &str, member: &str, sig: &str, args: &Value) -> Result<Value, String> {
+        let conn = Builder::address("unix:path=/run/dbus/system_bus_socket")
+            .and_then(|builder| builder.method_timeout(USER_CALL_TIMEOUT).build())
+            .map_err(|e| e.to_string())?;
+        super::do_call(&conn, dest, path, iface, member, sig, args)
     }
 
     pub fn services(&self) -> Result<BTreeMap<String, bool>, String> {

@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use gpui_kit::{*, prelude::FluentBuilder as _, component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, button::{Button, ButtonVariants as _}, input::{Editor, EditorState, Input, InputEvent, InputState}}};
+use gpui_kit::{*, prelude::FluentBuilder as _, component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, button::{Button, ButtonVariants as _}, input::{Editor, EditorState, InlineToken, InlineTokenSpan, Input, InputContent, InputEvent, InputState}}};
 use serde_json::Value;
 use sondecore::native::{Inspector, Monitor};
 use sondecore::remote::Endpoint;
@@ -35,9 +35,11 @@ pub struct Watch {
 
 impl Watch {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤消息，例如 type:signal svc:org.freedesktop.DBus"));
-        let subscription = cx.subscribe_in(&filter, window, |view, filter, event, _, cx| {
-            if matches!(event, InputEvent::Change) { view.apply_filter(filter.read(cx).value().as_str(), cx); }
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("输入过滤条件后按 Enter，例如 type:signal"));
+        let subscription = cx.subscribe_in(&filter, window, |view, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => view.commit_filter(window, cx),
+            InputEvent::Change => view.sync_filter(cx),
+            _ => {}
         });
         Self { endpoint: Endpoint::local("session"), filter, terms: Vec::new(), query: String::new(), resolve: None,
             expanded: false, paused: false, monitor: None, receive: None, rows: VecDeque::new(),
@@ -62,16 +64,95 @@ impl Watch {
     }
 
     pub fn set_filter(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.filter.update(cx, |state, cx| state.set_value(query.to_owned(), window, cx));
-        self.apply_filter(query, cx);
+        self.replace_filter(query.split_whitespace(), window, cx);
     }
 
     pub fn append_filter(&mut self, term: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let term = term.trim();
-        if term.is_empty() || self.query.to_ascii_lowercase().contains(&term.to_ascii_lowercase()) { return; }
-        let query = if self.query.trim().is_empty() { term.to_owned() } else { format!("{}  {term}", self.query.trim()) };
-        self.set_filter(&query, window, cx);
+        let current = self.filter.read(cx).content();
+        let mut text = current.text().to_string();
+        let mut added: Vec<(_, &str)> = Vec::new();
+        for word in term.split_whitespace().filter(|word| valid_filter_word(word)) {
+            if current.tokens().iter().any(|span| span.token().text().eq_ignore_ascii_case(word))
+                || added.iter().any(|(_, existing)| existing.eq_ignore_ascii_case(word)) { continue; }
+            if !text.is_empty() && !text.ends_with(char::is_whitespace) { text.push(' '); }
+            let start = text.len();
+            text.push_str(word);
+            added.push((start..text.len(), word));
+            text.push(' ');
+        }
+        if added.is_empty() { return; }
+        let mut content = InputContent::new(text);
+        for span in current.tokens() {
+            let Ok(next) = content.with_token(span.range(), span.token().clone()) else { return };
+            content = next;
+        }
+        for (range, word) in added {
+            let Ok(next) = content.with_token(range, InlineToken::new(word.to_owned(), word.to_owned())) else { return };
+            content = next;
+        }
+        self.install_filter(content, window, cx);
         self.expand(true, cx);
+    }
+
+    fn commit_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let content = self.filter.read(cx).content();
+        let mut words = Vec::new();
+        let mut start = 0;
+        for span in content.tokens() {
+            let range = span.range();
+            words.extend(content.text()[start..range.start].split_whitespace());
+            words.push(span.token().text().as_str());
+            start = range.end;
+        }
+        words.extend(content.text()[start..].split_whitespace());
+        self.replace_filter(words, window, cx);
+    }
+
+    fn replace_filter<'a>(&mut self, words: impl IntoIterator<Item = &'a str>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        for word in words.into_iter().filter(|word| valid_filter_word(word)) {
+            let start = text.len();
+            text.push_str(word);
+            spans.push((start..text.len(), InlineToken::new(word.to_owned(), word.to_owned())));
+            text.push(' ');
+        }
+        let Ok(content) = spans.into_iter().try_fold(InputContent::new(text), |content, (range, token)| {
+            content.with_token(range, token)
+        }) else { return };
+        self.install_filter(content, window, cx);
+    }
+
+    fn install_filter(&mut self, content: InputContent, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |state, cx| state.set_value(content, window, cx));
+        self.sync_filter(cx);
+    }
+
+    fn sync_filter(&mut self, cx: &mut Context<Self>) {
+        let query = self.filter.read(cx).tokens().iter().map(|span| span.token().text().as_str()).collect::<Vec<_>>().join(" ");
+        self.apply_filter(&query, cx);
+    }
+
+    fn change_token(&mut self, span: InlineTokenSpan, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |state, cx| {
+            if !state.tokens().contains(&span) { return; }
+            let mut range = span.range();
+            if edit {
+                let mut content = InputContent::new(state.value());
+                for other in state.tokens().iter().filter(|other| **other != span) {
+                    let Ok(next) = content.with_token(other.range(), other.token().clone()) else { return };
+                    content = next;
+                }
+                if state.set_tokens(content, cx).is_err() { return; }
+                state.focus(window, cx);
+                state.set_selected_range(range, cx);
+            } else {
+                if state.value().as_bytes().get(range.end) == Some(&b' ') { range.end += 1; }
+                state.set_selected_range(range, cx);
+                state.replace_text_in_range(None, "", window, cx);
+            }
+        });
+        self.sync_filter(cx);
     }
 
     fn apply_filter(&mut self, query: &str, cx: &mut Context<Self>) {
@@ -90,6 +171,7 @@ impl Watch {
         self.refilter(cx);
         if !names.is_empty() {
             let endpoint = self.endpoint.clone();
+            let query = self.query.clone();
             let generation = self.generation;
             self.resolve = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(200)).await;
@@ -98,7 +180,7 @@ impl Watch {
                     names.into_iter().filter_map(|(i, name)| Some((i, bus.owner(&name).ok()?.to_lowercase()))).collect::<Vec<_>>()
                 }).await;
                 let _ = this.update(cx, |view, cx| {
-                    if view.generation != generation { return; }
+                    if view.generation != generation || view.query != query { return; }
                     for (i, owner) in owners { view.terms[i].owner = Some(owner); }
                     view.refilter(cx);
                 });
@@ -233,6 +315,47 @@ impl Watch {
                             }))))
         });
     }
+
+    fn filter_input(&self, palette: Palette, cx: &Context<Self>) -> Input {
+        let view = cx.weak_entity();
+        let mono = cx.theme().mono_font_family.clone();
+        Input::new(&self.filter).id("watch-filter").small().cleanable(true).aria_label("过滤消息")
+            .token(move |token, _, _| {
+                let word = token.token().text().clone();
+                let range = token.range();
+                let start = range.start;
+                let (ink, fill) = filter_colors(&word, palette);
+                let action = |edit| {
+                    let view = view.clone();
+                    let word = word.clone();
+                    let range = range.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        let _ = view.update(cx, |watch, cx| {
+                            let span = watch.filter.read(cx).tokens().iter()
+                                .find(|span| span.range() == range && span.token().text() == &word).cloned();
+                            if let Some(span) = span { watch.change_token(span, edit, window, cx); }
+                        });
+                    }
+                };
+                let edit = action(true);
+                let remove = action(false);
+                div().id(("filter-token", start)).test_support().max_w(token.available_width())
+                    .h(token.line_height()).flex().items_center().gap_1().pl_2().pr_0p5()
+                    .rounded_md().bg(rgb(fill)).text_color(rgb(ink))
+                    .when(token.is_selected(), |chip| chip.border_1().border_color(rgb(ink)))
+                    .child(div().min_w_0().truncate().text_xs().font_family(mono.clone()).child(word.clone()))
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                        if event.click_count == 2 { window.defer(cx, edit.clone()); }
+                    })
+                    .child(Button::new(("remove-filter", start)).ghost().xsmall().label("×")
+                        .accessibility_label(format!("移除过滤条件 {word}"))
+                        .tooltip(format!("{word} · 双击编辑，回车确认"))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.defer(cx, remove.clone());
+                        }))
+            })
+    }
 }
 
 impl Render for Watch {
@@ -252,7 +375,7 @@ impl Render for Watch {
                 .child(Button::new("watch").small().label(if watching { "停止监听" } else { "开始监听" })
                     .map(|button| if watching { button } else { button.primary() })
                     .on_click(cx.listener(|view, _, _, cx| if view.monitor.is_some() { view.stop(cx) } else { view.start(cx) })))
-                .child(div().flex_1().min_w_0().child(Input::new(&self.filter).small().cleanable(true).aria_label("过滤消息")))
+                .child(div().flex_1().min_w_0().child(self.filter_input(palette, cx)))
                 .child(Button::new("pause-watch").ghost().small().disabled(!watching).label(if self.paused { "继续" } else { "暂停" })
                     .on_click(cx.listener(|view, _, _, cx| {
                         if view.paused { view.resume(); } else { view.paused = true; }
@@ -366,6 +489,19 @@ fn display_node(node: &Value) -> String {
 
 struct Term { field: String, value: String, owner: Option<String> }
 
+fn valid_filter_word(word: &str) -> bool { !word.chars().any(char::is_control) }
+
+fn filter_colors(word: &str, palette: Palette) -> (u32, u32) {
+    let (ink, fill) = match word.split_once(':').map(|(key, _)| key.to_ascii_lowercase()).as_deref() {
+        Some("svc" | "sender" | "dest") => (0x2456a0, 0xe6efff),
+        Some("type") => (0x0c6c62, 0xdef3ed),
+        Some("iface" | "member") => (0x654397, 0xefe7fb),
+        Some("prop" | "sig") => (0x805317, 0xfaeed9),
+        _ => (0x40597b, 0xe9eef5),
+    };
+    if palette.dark { (fill, ink) } else { (ink, fill) }
+}
+
 fn matches_terms(row: &Row, terms: &[Term]) -> bool {
     terms.iter().all(|term| {
         let test = |s: &str| { let s = s.to_lowercase(); s.contains(&term.value) || term.owner.as_ref().is_some_and(|name| s.contains(name)) };
@@ -403,5 +539,51 @@ mod tests {
         assert!(matches_terms(&row, &terms));
         terms[0].owner = Some(":1.99".into());
         assert!(!matches_terms(&row, &terms));
+    }
+
+    #[gpui_kit::test]
+    fn inline_filters_commit_edit_and_remove_independently(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext, WindowOptions, open_window};
+        use gpui_kit::test::TestWindowExt;
+
+        cx.update(gpui_kit::init);
+        let (window, watch) = cx.update(|cx| open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| super::Watch::new(window, cx))
+        })).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            watch.update(cx, |watch, cx| {
+                watch.insert(super::Arc::new(Row::new(&json!({"type":"signal", "member":"First"}))));
+                watch.insert(super::Arc::new(Row::new(&json!({"type":"signal", "member":"Second"}))));
+                watch.insert(super::Arc::new(Row::new(&json!({"type":"method_call", "member":"Second"}))));
+                watch.append_filter("type:signal", window, cx);
+            });
+            window.render_frame(cx);
+            window.click("watch-filter", cx);
+            window.press("end", cx);
+            window.input("member:Second", cx);
+        }).unwrap();
+        cx.update(|cx| {
+            assert_eq!(watch.read(cx).visible.iter().copied().collect::<Vec<_>>(), [0, 1]);
+            assert_eq!(watch.read(cx).filter.read(cx).value().as_str(), "type:signal member:Second");
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.press("enter", cx);
+        }).unwrap();
+        cx.update(|cx| assert_eq!(watch.read(cx).visible.iter().copied().collect::<Vec<_>>(), [1]));
+            let start = "type:signal ".len();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(("filter-token", start), cx);
+        }).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.input("member:First", cx);
+            window.press("enter", cx);
+        }).unwrap();
+        cx.update(|cx| assert_eq!(watch.read(cx).visible.iter().copied().collect::<Vec<_>>(), [0]));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("remove-filter", start), cx);
+        }).unwrap();
+        cx.update(|cx| assert_eq!(watch.read(cx).visible.iter().copied().collect::<Vec<_>>(), [0, 1]));
     }
 }

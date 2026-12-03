@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="org.github.mhduiy.sonde.call-system-bus">
+    <description>Run one Sonde system bus operation</description>
+    <description xml:lang="zh_CN">执行一次 Sonde 系统总线操作</description>
+    <message>Administrator authentication is required for this Sonde system bus operation</message>
+    <message xml:lang="zh_CN">执行此 Sonde 系统总线操作需要管理员认证</message>
+    <icon_name>sonde</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/sonde</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--authorized-call</annotate>
+  </action>
+</policyconfig>

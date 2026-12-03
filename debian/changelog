@@ -1,3 +1,11 @@
+sonde (0.2.5) unstable; urgency=medium
+
+  * Allow a single local system bus operation to be retried through Polkit.
+  * Add editable inline tags to the monitor filter input.
+  * Give manual calls time to wait for service authentication.
+
+ -- zhangkun <zhangkun2@uniontech.com>  Thu, 03 Dec 2026 22:16:52 +0800
+
 sonde (0.2.4) unstable; urgency=medium
 
   * Browse and debug remote D-Bus over SSH without installing a remote agent.

@@ -23,6 +23,7 @@ override_dh_auto_install:
 	install -Dm755 $(CARGO_TARGET_DIR)/release/sonde debian/sonde/usr/bin/sonde
 	install -Dm644 data/sonde.desktop debian/sonde/usr/share/applications/sonde.desktop
 	install -Dm644 data/sonde.svg debian/sonde/usr/share/icons/hicolor/scalable/apps/sonde.svg
+	install -Dm644 data/org.github.mhduiy.sonde.policy debian/sonde/usr/share/polkit-1/actions/org.github.mhduiy.sonde.policy
 
 override_dh_auto_clean:
 	dh_clean debian/rust-toolchain/ debian/cargo-target/ debian/cargo-home/

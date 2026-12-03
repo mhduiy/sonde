@@ -28,6 +28,7 @@ pub struct Node {
     pub signature: String,
     pub access: String,
     pub annotations: BTreeMap<String, String>,
+    pub introspection_error: Option<String>,
 }
 
 impl Node {
@@ -119,6 +120,11 @@ impl Object {
         else { self.children.iter().find_map(|child| child.find(id)) }
     }
 
+    pub fn replace_path(&mut self, path: &str, replacement: Object) {
+        if self.node.path == path { *self = replacement; }
+        else { insert_path(self, replacement); }
+    }
+
     pub fn matching_id(&self, name: &str) -> Option<SharedString> {
         if self.node.name == name && matches!(self.node.kind.as_str(), "method" | "property") {
             Some(self.id.clone())
@@ -179,32 +185,43 @@ pub fn discover(endpoint: &Endpoint, dest: &str) -> Result<(Value, Option<Object
     let info = conn.service_info(dest)?;
     let Some(owner) = info["owner"].as_str() else { return Ok((info, None)) };
     let mut seen = HashSet::new();
-    let mut root = object(&conn, owner, "/", &mut seen, 0)?;
+    let mut root = object(&|path| conn.introspect(owner, path), "/", &mut seen, 0)?;
     sort_tree(&mut root);
     Ok((info, Some(root)))
 }
 
 pub fn start_service(endpoint: &Endpoint, dest: &str) -> Result<Value, String> {
-    Inspector::connect(endpoint)?.call(DAEMON, DAEMON_PATH, DAEMON, "StartServiceByName", "su", &json!([
+    Inspector::connect_for_user_call(endpoint)?.call(DAEMON, DAEMON_PATH, DAEMON, "StartServiceByName", "su", &json!([
         {"text": dest}, {"text": "0"}
     ]))
 }
 
-fn object(conn: &Inspector, owner: &str, path: &str, seen: &mut HashSet<String>, depth: usize) -> Result<Object, String> {
+pub fn discover_authorized_path(endpoint: &Endpoint, dest: &str, path: &str) -> Result<Object, String> {
+    let conn = Inspector::connect(endpoint)?;
+    let owner = conn.owner(dest)?;
+    let xml = crate::authorization::introspect(&owner, path)?;
+    let mut root = object(&|current| {
+        if current == path { Ok(xml.clone()) } else { conn.introspect(&owner, current) }
+    }, path, &mut HashSet::new(), 0)?;
+    sort_tree(&mut root);
+    Ok(root)
+}
+
+fn object(introspect: &impl Fn(&str) -> Result<String, String>, path: &str, seen: &mut HashSet<String>, depth: usize) -> Result<Object, String> {
     if seen.len() == 4000 || depth == 128 {
         return Err("对象发现已达到上限".into());
     }
     seen.insert(path.to_owned());
-    let xml = conn.introspect(owner, path)?;
+    let xml = introspect(path)?;
     let doc = Document::parse_with_options(&xml, ParsingOptions {
         allow_dtd: true, nodes_limit: 50_000, ..Default::default()
     }).map_err(|error| error.to_string())?;
     let root = doc.root_element();
     if !root.has_tag_name("node") { return Err("内省 XML 缺少根对象".into()); }
-    parse_object(conn, owner, path, root, seen, depth)
+    parse_object(introspect, path, root, seen, depth)
 }
 
-fn parse_object(conn: &Inspector, owner: &str, path: &str, root: roxmltree::Node<'_, '_>, seen: &mut HashSet<String>, depth: usize) -> Result<Object, String> {
+fn parse_object(introspect: &impl Fn(&str) -> Result<String, String>, path: &str, root: roxmltree::Node<'_, '_>, seen: &mut HashSet<String>, depth: usize) -> Result<Object, String> {
     let mut result = path_node(path);
     let base = format!("{}/", path.trim_end_matches('/'));
     for child in root.children().filter(roxmltree::Node::is_element) {
@@ -219,11 +236,12 @@ fn parse_object(conn: &Inspector, owner: &str, path: &str, root: roxmltree::Node
             if seen.len() >= 4000 || depth >= 127 { return Err("对象发现已达到上限".into()); }
             let found = if child.children().any(|item| item.is_element()) {
                 seen.insert(child_path.clone());
-                parse_object(conn, owner, &child_path, child, seen, depth + 1)
-            } else { object(conn, owner, &child_path, seen, depth + 1) };
+                parse_object(introspect, &child_path, child, seen, depth + 1)
+            } else { object(introspect, &child_path, seen, depth + 1) };
             let child = found.unwrap_or_else(|error| {
                 let mut child = path_node(&child_path);
                 child.node.name = format!("{child_path} — {error}");
+                child.node.introspection_error = Some(error);
                 child
             });
             insert_path(&mut result, child);
