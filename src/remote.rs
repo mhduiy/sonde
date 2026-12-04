@@ -1,8 +1,9 @@
-use std::{sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::Duration};
+use std::{cell::Cell, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::Duration};
 
 use gpui_kit::{*, component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _}, checkbox::Checkbox,
+    dialog::DialogEntrance,
     input::{Input, InputContentType, InputState},
     menu::{DropdownMenu, PopupMenuItem},
 }, prelude::FluentBuilder as _};
@@ -58,6 +59,7 @@ impl RemoteForm {
         }
     }
 
+    #[cfg(test)]
     pub fn visible(&self) -> bool { self.visible }
 
     pub fn open(&mut self, current: Option<Arc<SshSession>>, window: &mut Window, cx: &mut Context<Self>) {
@@ -71,7 +73,20 @@ impl RemoteForm {
         if let Some(profile) = self.current.as_ref().map(|session| session.profile().clone()) {
             self.fill(&profile, window, cx);
         }
-        self.host.read(cx).focus_handle(cx).focus(window, cx);
+        let form = cx.entity();
+        let host = self.host.clone();
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) { host.read(cx).focus_handle(cx).focus(window, cx); }
+            let close = form.clone();
+            let cancel = form.clone();
+            dialog.title("远程连接").centered().w(px(520.)).entrance(DialogEntrance::Fade).overlay_closable(false)
+                .on_ok(|_, _, _| false)
+                .on_close(move |_, window, cx| close.update(cx, |form, cx| form.cancel(window, cx)))
+                .child(form.clone())
+                .footer(div().flex().justify_end().child(Button::new("remote-cancel").small().label("取消")
+                    .on_click(move |_, window, cx| cancel.update(cx, |form, cx| form.close(window, cx)))))
+        });
         cx.notify();
     }
 
@@ -86,7 +101,14 @@ impl RemoteForm {
         }
     }
 
-    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible { return; }
+        self.cancel(window, cx);
+        window.close_dialog(cx);
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible { return; }
         self.clear_inputs(window, cx);
         if let Some(cancelled) = self.cancelled.take() { cancelled.store(true, Ordering::Relaxed); }
         self.generation = self.generation.wrapping_add(1);
@@ -193,7 +215,7 @@ impl RemoteForm {
                         if let Some(error) = session.warning().or(warning.as_deref()) {
                             feedback::notice(format!("SSH 已连接，未能保存或读取凭据：{error}"), window, cx);
                         }
-                        view.cancel(window, cx);
+                        view.close(window, cx);
                         cx.emit(RemoteEvent::Connected(session));
                     }
                     Err(error) => { view.error = error; view.status.clear(); cx.notify(); }
@@ -257,17 +279,13 @@ impl Render for RemoteForm {
         let profile_menu = self.profiles.clone();
         let aliases = self.aliases.clone();
         let view = cx.weak_entity();
-        let stop = |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| view.cancel(window, cx);
-        let mut panel = div().w_full().max_w(px(520.)).min_h_0().flex().flex_col().gap_3().p_5()
-            .rounded_lg().border_1().border_color(rgb(palette.line)).bg(rgb(palette.panel))
-            .child(div().flex().items_center().justify_between().child(div().font_semibold().text_lg().child("远程连接"))
-                .child(Button::new("remote-cancel").ghost().small().label("取消").on_click(cx.listener(move |view, _, window, cx| stop(view, window, cx)))))
+        let mut panel = div().id("remote-form").w_full().flex().flex_col().gap_3()
             .child(div().text_sm().text_color(rgb(palette.muted)).child("通过 SSH 查看远端 D-Bus。无需在远端安装 Sonde。"));
         if let Some(session) = &self.current {
             panel = panel.child(div().flex().items_center().justify_between().gap_2()
                 .child(div().min_w_0().truncate().text_sm().child(format!("{}  ·  {}", session.label(), if session.is_connected() { "已连接" } else { "已断开" })))
                 .child(Button::new("remote-end-session").small().label("断开").on_click(cx.listener(move |view, _, window, cx| {
-                    stop(view, window, cx);
+                    view.close(window, cx);
                     cx.emit(RemoteEvent::Disconnected);
                 }))));
         }
@@ -313,11 +331,9 @@ impl Render for RemoteForm {
                     .child(Button::new("remote-remove-host").small().ghost().label("删除连接").disabled(busy || !remembered)
                         .on_click(cx.listener(|view, _, window, cx| view.forget(true, window, cx)))));
         }
-        div().id("remote-form").role(Role::Dialog).aria_label("远程连接").size_full().min_h_0().overflow_y_scroll()
-            .flex().flex_col().items_center().p_4().bg(rgb(palette.canvas))
-            .child(panel
-                .when(!self.status.is_empty(), |panel| panel.child(div().text_sm().text_color(rgb(palette.muted)).child(self.status.clone())))
-                .when(!self.error.is_empty(), |panel| panel.child(div().id("remote-error").role(Role::Alert).text_sm().text_color(cx.theme().danger).child(self.error.clone()))))
+        panel
+            .when(!self.status.is_empty(), |panel| panel.child(div().text_sm().text_color(rgb(palette.muted)).child(self.status.clone())))
+            .when(!self.error.is_empty(), |panel| panel.child(div().id("remote-error").role(Role::Alert).text_sm().text_color(cx.theme().danger).child(self.error.clone())))
     }
 }
 

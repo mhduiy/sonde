@@ -190,18 +190,19 @@ fn do_call(
     member: &str,
     args_sig: &str,
     args: &J,
+    interactive_timeout: Option<Duration>,
 ) -> Result<J, String> {
     let values = sig::from_json_args(args_sig, args)?;
 
     let reply = if values.is_empty() {
-        c.call_method(Some(dest), path, Some(iface), member, &())
+        invoke(c, dest, path, iface, member, &(), interactive_timeout)
     } else {
         let mut b = zvariant::StructureBuilder::new();
         for v in values {
             b = b.append_field(v);
         }
         match b.build() {
-            Ok(st) => c.call_method(Some(dest), path, Some(iface), member, &st),
+            Ok(st) => invoke(c, dest, path, iface, member, &st, interactive_timeout),
             Err(e) => return Err(e.to_string()),
         }
     };
@@ -227,7 +228,37 @@ fn do_call(
     })
 }
 
-fn monitor_loop(conn: Result<Connection, String>, elevated: bool, mut emit: impl FnMut(&[J]), stop: Arc<AtomicBool>) {
+fn invoke(
+    c: &Connection, dest: &str, path: &str, iface: &str, member: &str,
+    body: &(impl serde::Serialize + zvariant::DynamicType), interactive_timeout: Option<Duration>,
+) -> zbus::Result<zbus::Message> {
+    use zbus::{Message, MessageStream, message::{Flags, Type}};
+    let Some(timeout) = interactive_timeout else {
+        return c.call_method(Some(dest), path, Some(iface), member, body);
+    };
+    let method = Message::method_call(path, member)?.destination(dest)?.interface(iface)?
+        .with_flags(Flags::AllowInteractiveAuth)?.build(body)?;
+    let serial = method.primary_header().serial_num();
+    async_io::block_on(future::or(async {
+        let mut replies = MessageStream::from(c.inner());
+        c.inner().send(&method).await?;
+        while let Some(reply) = replies.next().await {
+            let reply = reply?;
+            if reply.header().reply_serial() != Some(serial) { continue; }
+            match reply.message_type() {
+                Type::Error => return Err(reply.into()),
+                Type::MethodReturn => return Ok(reply),
+                _ => {}
+            }
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())
+    }, async {
+        Timer::after(timeout).await;
+        Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+    }))
+}
+
+fn monitor_loop(conn: Result<Connection, String>, administrator: Option<&str>, mut emit: impl FnMut(&[J]), stop: Arc<AtomicBool>) {
     let conn = match conn {
         Ok(conn) => conn,
         Err(e) => { emit(&[notice("error", &format!("连接总线失败: {e}"))]); return; }
@@ -252,8 +283,8 @@ fn monitor_loop(conn: Result<Connection, String>, elevated: bool, mut emit: impl
     if stop.load(Ordering::Relaxed) { return; }
 
     let iter = if let Err(error) = become_monitor {
-        if elevated {
-            emit(&[notice("error", &format!("远端管理员无法全量监听：{error}"))]);
+        if let Some(role) = administrator {
+            emit(&[notice("error", &format!("{role}无法全量监听：{error}"))]);
             return;
         }
         // 降级：只能收到广播信号。系统总线上非特权用户走的就是这条路。
@@ -272,7 +303,7 @@ fn monitor_loop(conn: Result<Connection, String>, elevated: bool, mut emit: impl
             }
         }
     } else {
-        emit(&[notice("ready", if elevated { "全量监听 · 远端管理员" } else { "全量监听" })]);
+        emit(&[notice("ready", &administrator.map_or_else(|| "全量监听".into(), |role| format!("全量监听 · {role}")))]);
         MessageIterator::from(conn)
     };
 

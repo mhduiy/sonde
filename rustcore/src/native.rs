@@ -15,7 +15,7 @@ const USER_CALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 impl crate::remote::ElevatedConnection {
     pub fn call(&self, dest: &str, path: &str, iface: &str, member: &str, sig: &str, args: &Value) -> Result<Value, String> {
-        super::do_call(&self.connection, dest, path, iface, member, sig, args).map_err(|error| {
+        super::do_call(&self.connection, dest, path, iface, member, sig, args, None).map_err(|error| {
             if error.starts_with("org.") && !error.starts_with("org.freedesktop.DBus.Error.NoReply")
                 && !error.starts_with("org.freedesktop.DBus.Error.Disconnected")
                 && !error.starts_with("org.freedesktop.DBus.Error.Timeout") { error }
@@ -24,7 +24,7 @@ impl crate::remote::ElevatedConnection {
     }
 }
 
-pub struct Inspector(Connection, Endpoint);
+pub struct Inspector(Connection, Endpoint, bool);
 
 pub(crate) fn connection(endpoint: &Endpoint) -> Result<Connection, String> {
     connect_with_timeout(endpoint, PROBE_TIMEOUT)
@@ -39,20 +39,28 @@ fn connect_with_timeout(endpoint: &Endpoint, timeout: Duration) -> Result<Connec
     builder.build().map_err(|e| e.to_string())
 }
 
+fn local_system(timeout: Duration) -> Result<Connection, String> {
+    Builder::address("unix:path=/run/dbus/system_bus_socket")
+        .and_then(|builder| builder.method_timeout(timeout).build()).map_err(|e| e.to_string())
+}
+
+pub fn monitor_local_system(emit: impl FnMut(&[Value]), stop: Arc<AtomicBool>) {
+    super::monitor_loop(local_system(PROBE_TIMEOUT), Some("本机管理员"), emit, stop);
+}
+
 impl Inspector {
     pub fn connect(endpoint: &Endpoint) -> Result<Self, String> {
-        connection(endpoint).map(|conn| Self(conn, endpoint.clone()))
+        connection(endpoint).map(|conn| Self(conn, endpoint.clone(), false))
     }
 
     pub fn connect_for_user_call(endpoint: &Endpoint) -> Result<Self, String> {
-        connect_with_timeout(endpoint, USER_CALL_TIMEOUT).map(|conn| Self(conn, endpoint.clone()))
+        let interactive = endpoint.remote.is_none() && endpoint.bus == "system";
+        connect_with_timeout(endpoint, USER_CALL_TIMEOUT).map(|conn| Self(conn, endpoint.clone(), interactive))
     }
 
     pub fn call_system_once(dest: &str, path: &str, iface: &str, member: &str, sig: &str, args: &Value) -> Result<Value, String> {
-        let conn = Builder::address("unix:path=/run/dbus/system_bus_socket")
-            .and_then(|builder| builder.method_timeout(USER_CALL_TIMEOUT).build())
-            .map_err(|e| e.to_string())?;
-        super::do_call(&conn, dest, path, iface, member, sig, args)
+        let conn = local_system(USER_CALL_TIMEOUT)?;
+        super::do_call(&conn, dest, path, iface, member, sig, args, None)
     }
 
     pub fn services(&self) -> Result<BTreeMap<String, bool>, String> {
@@ -71,7 +79,7 @@ impl Inspector {
     }
 
     pub fn call(&self, dest: &str, path: &str, iface: &str, member: &str, sig: &str, args: &Value) -> Result<Value, String> {
-        super::do_call(&self.0, dest, path, iface, member, sig, args)
+        super::do_call(&self.0, dest, path, iface, member, sig, args, self.2.then_some(USER_CALL_TIMEOUT))
     }
 
     pub fn read_property(&self, dest: &str, path: &str, iface: &str, name: &str) -> Result<Value, String> {
@@ -116,7 +124,7 @@ impl Monitor {
                 if cancelled.load(Ordering::Relaxed) { return; }
                 let (connection, _bridge) = connect();
                 super::monitor_loop(
-                    connection, _bridge.is_some(),
+                    connection, _bridge.as_ref().map(|_| "远端管理员"),
                     |batch| {
                         if !cancelled.load(Ordering::Relaxed) && !receive(batch) {
                             cancelled.store(true, Ordering::Relaxed);

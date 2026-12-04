@@ -2,6 +2,7 @@ use super::Sonde;
 use crate::Options;
 use gpui_kit::{AppContext, Bounds, TestAppContext, WindowBounds, WindowOptions, init, open_window, px, size};
 use gpui_kit::test::TestWindowExt;
+use gpui_kit::component::WindowExt as _;
 use sondecore::remote::Endpoint;
 
 #[gpui_kit::test]
@@ -35,11 +36,24 @@ fn changing_target_clears_service_results_and_stops_old_operations(cx: &mut Test
         });
         window.render_frame(cx);
         assert!(window.try_find("org.example.PreviousHost").is_none_or(|row| !row.visible()));
+        view.update(cx, |view, cx| view.update_services(vec![("org.example.CurrentHost".into(), true)], cx));
+        window.render_frame(cx);
+        let service_bounds = window.find("org.example.CurrentHost").bounds();
         window.click("remote-connect", cx);
         window.render_frame(cx);
         assert!(view.read(cx).remote_form.read(cx).visible());
+        assert!(window.has_active_dialog(cx));
+        assert_eq!(window.find("org.example.CurrentHost").bounds(), service_bounds);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert!(!view.read(cx).remote_form.read(cx).visible());
+        window.click("remote-connect", cx);
+        window.render_frame(cx);
         window.click("remote-cancel", cx);
         window.render_frame(cx);
         assert!(!view.read(cx).remote_form.read(cx).visible());
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(window.find("org.example.CurrentHost").bounds(), service_bounds);
     }).unwrap();
 }

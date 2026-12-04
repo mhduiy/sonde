@@ -419,9 +419,9 @@ impl Render for Detail {
         if let Some(failed) = &self.denied_call {
             let label = if self.endpoint.remote.is_some() { "以远端管理员身份重试" } else {
                 match failed.operation {
-                    Operation::Call => "授权后重试调用",
-                    Operation::Read => "授权后重试读取",
-                    Operation::Write => "授权后重试写入",
+                    Operation::Call => "以本机管理员身份重试调用",
+                    Operation::Read => "以本机管理员身份重试读取",
+                    Operation::Write => "以本机管理员身份重试写入",
                 }
             };
             body = body.child(Button::new("authorize-call").small().label(label).disabled(pending)

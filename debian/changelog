@@ -1,3 +1,10 @@
+sonde (0.2.9) unstable; urgency=medium
+
+  * Support interactive Polkit authorization for manual local system bus calls and full monitoring.
+  * Keep the workspace visible behind the remote connection dialog and use a stationary fade.
+
+ -- zhangkun <zhangkun2@uniontech.com>  Fri, 04 Dec 2026 18:41:23 +0800
+
 sonde (0.2.8) unstable; urgency=medium
 
   * Add remote sudo authorization for full system bus monitoring and single operations.

@@ -15,4 +15,18 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/sonde</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">--authorized-call</annotate>
   </action>
+  <action id="org.github.mhduiy.sonde.monitor-system-bus">
+    <description>Monitor the local system bus</description>
+    <description xml:lang="zh_CN">全量监听本机系统总线</description>
+    <message>Authenticate to monitor all traffic on the local system bus until monitoring stops</message>
+    <message xml:lang="zh_CN">全量监听本机系统总线需要管理员认证，权限在停止监听后结束</message>
+    <icon_name>sonde</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/sonde</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--authorized-monitor</annotate>
+  </action>
 </policyconfig>

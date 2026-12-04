@@ -133,7 +133,6 @@ impl Sonde {
                 if let Some(session) = &view.endpoint.remote { session.disconnect(); }
                 view.change_endpoint(endpoint, cx);
             }),
-            cx.observe(&remote_form, |_, _, cx| cx.notify()),
         ];
         let initial = options.service.or_else(|| options.demo.then(|| bus::DAEMON.into()));
         let mut view = Self {
@@ -781,7 +780,6 @@ impl Sonde {
                 .child(Button::new("remote-connect").small().label(self.endpoint.label())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.remote_form.update(cx, |form, cx| form.open(view.endpoint.remote.clone(), window, cx));
-                        cx.notify();
                     })))
                 .when_some(self.endpoint.remote.clone(), |bar, session| {
                     bar.child(div().text_xs().text_color(rgb(if session.is_connected() { palette.live } else { palette.muted }))
@@ -789,7 +787,7 @@ impl Sonde {
                         .child(Button::new("remote-disconnect").ghost().small().label("断开")
                             .on_click(cx.listener(|view, _, window, cx| {
                                 if let Some(session) = &view.endpoint.remote { session.disconnect(); }
-                                view.remote_form.update(cx, |form, cx| form.cancel(window, cx));
+                                view.remote_form.update(cx, |form, cx| form.close(window, cx));
                                 view.change_endpoint(Endpoint::local(&view.endpoint.bus), cx);
                             })))
                 })
@@ -855,16 +853,12 @@ impl Render for Sonde {
             .rounded_tl(radii.top_left).rounded_tr(radii.top_right)
             .rounded_bl(radii.bottom_left).rounded_br(radii.bottom_right)
             .child(self.title_bar(palette, window, cx))
-            .when(self.remote_form.read(cx).visible(), |root| root.child(
-                div().flex_1().min_h_0().overflow_hidden().child(self.remote_form.clone())
+            .child(div().flex_1().min_h_0().overflow_hidden().child(
+                v_resizable("main").with_state(&self.main_layout)
+                    .child(resizable_panel().size_range(px(150.)..Pixels::MAX).child(self.browse_panes(palette, cx)))
+                    .child(resizable_panel().size(if self.watch.read(cx).expanded() { px(278.) } else { px(44.) }).size_range(px(44.)..Pixels::MAX).fixed()
+                        .child(self.watch.clone())),
             ))
-            .when(!self.remote_form.read(cx).visible(), |root| root
-                .child(div().flex_1().min_h_0().overflow_hidden().child(
-                    v_resizable("main").with_state(&self.main_layout)
-                        .child(resizable_panel().size_range(px(150.)..Pixels::MAX).child(self.browse_panes(palette, cx)))
-                        .child(resizable_panel().size(if self.watch.read(cx).expanded() { px(278.) } else { px(44.) }).size_range(px(44.)..Pixels::MAX).fixed()
-                            .child(self.watch.clone())),
-                )))
     }
 }
 

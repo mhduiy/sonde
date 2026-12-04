@@ -21,7 +21,7 @@ pub struct Watch {
     expanded: bool,
     paused: bool,
     pending: VecDeque<Arc<Row>>,
-    monitor: Option<Monitor>,
+    monitor: Option<RunningMonitor>,
     elevated: bool,
     remote_auth: Option<crate::remote_authorization::Authorization>,
     receive: Option<Task<()>>,
@@ -34,6 +34,17 @@ pub struct Watch {
     _filter: Subscription,
     generation: u64,
     layout_sequence: u64,
+}
+
+enum RunningMonitor {
+    Native { _monitor: Monitor },
+    Local { _monitor: crate::authorization::LocalMonitor },
+}
+
+enum MonitorSource {
+    Ordinary,
+    Local,
+    Remote(sondecore::remote::ElevatedConnection),
 }
 
 impl Watch {
@@ -207,12 +218,16 @@ impl Watch {
     }
 
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        self.start_on(None, cx);
+        self.start_on(MonitorSource::Ordinary, cx);
     }
 
     fn authorize_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.endpoint.bus != "system" || self.elevated || self.remote_auth.is_some() { return; }
-        let Some(session) = self.endpoint.remote.clone() else { return };
+        let Some(session) = self.endpoint.remote.clone() else {
+            self.stop(cx);
+            self.start_on(MonitorSource::Local, cx);
+            return;
+        };
         let this = cx.weak_entity();
         let generation = self.generation;
         self.remote_auth = Some(crate::remote_authorization::open(session,
@@ -222,7 +237,7 @@ impl Watch {
                     if view.generation != generation { return; }
                     view.remote_auth = None;
                     match result {
-                        Some(Ok(bridge)) => { view.stop(cx); view.start_on(Some(bridge), cx); }
+                        Some(Ok(bridge)) => { view.stop(cx); view.start_on(MonitorSource::Remote(bridge), cx); }
                         Some(Err(error)) => crate::feedback::notice(error, window, cx),
                         None => {}
                     }
@@ -232,28 +247,34 @@ impl Watch {
         cx.notify();
     }
 
-    fn start_on(&mut self, bridge: Option<sondecore::remote::ElevatedConnection>, cx: &mut Context<Self>) {
+    fn start_on(&mut self, source: MonitorSource, cx: &mut Context<Self>) {
         if self.monitor.is_some() { return; }
         self.expand(true, cx);
         self.paused = false;
         let (sender, receiver) = async_channel::bounded(8);
         let generation = self.generation;
-        let elevated = bridge.is_some();
+        let elevated = !matches!(source, MonitorSource::Ordinary);
         let receive = move |batch: &[Value]| {
             let rows = batch.iter().map(|value| if value["type"] == "notice" {
                 Err(SharedString::from(field(value, "member").to_owned()))
             } else { Ok(Arc::new(Row::new(value))) }).collect::<Vec<_>>();
             sender.send_blocking(rows).is_ok()
         };
-        let monitor = match bridge {
-            Some(bridge) => Monitor::start_elevated(bridge, receive),
-            None => Monitor::start(self.endpoint.clone(), receive),
+        let monitor = match source {
+            MonitorSource::Ordinary => Monitor::start(self.endpoint.clone(), receive)
+                .map(|monitor| RunningMonitor::Native { _monitor: monitor }).map_err(|e| e.to_string()),
+            MonitorSource::Local => crate::authorization::start_monitor(receive)
+                .map(|monitor| RunningMonitor::Local { _monitor: monitor }),
+            MonitorSource::Remote(bridge) => Monitor::start_elevated(bridge, receive)
+                .map(|monitor| RunningMonitor::Native { _monitor: monitor }).map_err(|e| e.to_string()),
         };
         match monitor {
             Ok(monitor) => {
                 self.monitor = Some(monitor);
                 self.elevated = elevated;
-                self.status = "正在连接监听…".into();
+                self.status = if matches!(&self.monitor, Some(RunningMonitor::Local { .. })) {
+                    "等待本机系统授权…"
+                } else { "正在连接监听…" }.into();
                 self.receive = Some(cx.spawn(async move |this, cx| {
                     while let Ok(batch) = receiver.recv().await {
                         if this.update(cx, |view, cx| {
@@ -264,7 +285,7 @@ impl Watch {
                         if view.generation != generation { return; }
                         view.monitor = None;
                         view.elevated = false;
-                        if matches!(view.status.as_ref(), "正在连接监听…" | "全量监听" | "全量监听 · 远端管理员") {
+                        if matches!(view.status.as_ref(), "等待本机系统授权…" | "正在连接监听…") || view.status.starts_with("全量监听") {
                             view.status = "监听连接已关闭".into();
                         }
                         cx.notify();
@@ -417,7 +438,7 @@ impl Render for Watch {
                 .child(Button::new("watch").small().label(if watching { "停止监听" } else { "开始监听" })
                     .map(|button| if watching { button } else { button.primary() })
                     .on_click(cx.listener(|view, _, _, cx| if view.monitor.is_some() { view.stop(cx) } else { view.start(cx) })))
-                .when(self.endpoint.bus == "system" && self.endpoint.remote.is_some() && !self.elevated, |bar| bar.child(
+                .when(self.endpoint.bus == "system" && !self.elevated, |bar| bar.child(
                     Button::new("authorize-monitor").small().label("授权全量监听").disabled(self.remote_auth.is_some())
                         .on_click(cx.listener(|view, _, window, cx| view.authorize_monitor(window, cx)))))
                 .child(div().flex_1().min_w_0().child(self.filter_input(palette, cx)))

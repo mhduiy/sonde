@@ -162,8 +162,10 @@ fn screenshot(options: Options, path: &str) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
-    if std::env::args().nth(1).as_deref() == Some(authorization::COMMAND) {
-        return authorization::helper();
+    match std::env::args().nth(1).as_deref() {
+        Some(authorization::COMMAND) => return authorization::helper(),
+        Some(authorization::MONITOR_COMMAND) => return authorization::monitor_helper(),
+        _ => {}
     }
     if sondecore::remote::is_askpass() {
         return sondecore::remote::askpass();
