@@ -387,14 +387,14 @@ impl Render for Watch {
                     .child(dot(if watching && !self.paused { palette.live } else { palette.muted }))
                     .child(format!("显示 {} / 收到 {}", self.visible.len(), self.total))))
             .when(expanded, |pane| pane.child(
-                div().flex().flex_col().with_animation(("watch-content", self.layout_sequence), Animation::new(Duration::from_millis(180)),
+                div().flex_1().min_h_0().flex().flex_col().with_animation(("watch-content", self.layout_sequence), Animation::new(Duration::from_millis(180)),
                     |content, progress| content.opacity(progress))
                     .child(div().text_xs().px_3().py_1().text_color(rgb(palette.muted))
                         .child(if self.paused { format!("已暂停 · 缓冲 {} 条", self.pending.len()).into() } else { self.status.clone() }))
                     .child(traffic().h(px(27.)).flex_shrink_0().bg(rgb(palette.panel)).text_xs().font_semibold().text_color(rgb(palette.muted))
                         .children(["时间 (UTC)", "类型", "发送方", "接收方", "消息", "对象路径"].into_iter().enumerate().map(|(i, label)| cell(i).child(label))))
                     .child(div().min_h_0().flex_1().overflow_hidden().child(if self.visible.is_empty() {
-                        empty_message(if !watching { "点击「开始监听」查看实时消息。" } else if self.query.is_empty() { "等待会话总线上的消息…" } else { "没有符合过滤条件的消息。" }, palette).into_any_element()
+                        empty_message(if !watching { "点击「开始监听」查看实时消息。" } else if self.query.is_empty() { "等待当前总线上的消息…" } else { "没有符合过滤条件的消息。" }, palette).into_any_element()
                     } else {
                         uniform_list("messages", self.visible.len(), move |range, _, cx| {
                             let Some(entity) = view.upgrade() else { return Vec::new() };
@@ -404,7 +404,7 @@ impl Render for Watch {
                                 let row = monitor.rows.get((id - monitor.first) as usize)?;
                                 let selected = row.clone();
                                 let view_for_click = view.clone();
-                                Some(traffic().id(id as usize).h(px(24.)).font_family(mono.clone()).text_size(px(11.))
+                                Some(traffic().id(id as usize).test_support().h(px(24.)).font_family(mono.clone()).text_size(px(11.))
                                     .when(index % 2 == 1, |row| row.bg(rgb(palette.panel)))
                                     .hover(|row| row.bg(rgb(palette.selection))).cursor_pointer()
                                     .on_click(move |_, window, cx| Watch::show_message(selected.clone(), view_for_click.clone(), window, cx))
@@ -573,9 +573,11 @@ mod tests {
             window.press("enter", cx);
         }).unwrap();
         cx.update(|cx| assert_eq!(watch.read(cx).visible.iter().copied().collect::<Vec<_>>(), [1]));
-            let start = "type:signal ".len();
+        let start = "type:signal ".len();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            let row = window.find(1usize);
+            assert!(row.visible() && row.bounds().size.height > gpui_kit::px(0.));
             window.double_click(("filter-token", start), cx);
         }).unwrap();
         cx.update_window(window, |_, window, cx| {

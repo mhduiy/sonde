@@ -769,8 +769,9 @@ impl Sonde {
     fn title_bar(&self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bus_offset = transition("bus-highlight", if self.endpoint.bus == "system" { px(76.) } else { px(0.) },
             Transition::new(Duration::from_millis(150)), window, cx);
+        let theme_width = px(34.);
         let theme_offset = transition("theme-highlight", match self.theme {
-            Some(ThemeMode::Light) => px(0.), Some(ThemeMode::Dark) => px(54.), None => px(108.),
+            Some(ThemeMode::Light) => px(0.), Some(ThemeMode::Dark) => theme_width, None => theme_width * 2.,
         }, Transition::new(Duration::from_millis(150)), window, cx);
         TitleBar::new().h(px(49.)).pl_4().bg(rgb(palette.canvas)).border_color(rgb(palette.line))
             .child(div().flex().flex_1().min_w_0().h_full().items_center().gap_3().pr_2()
@@ -798,9 +799,15 @@ impl Sonde {
                             .on_click(cx.listener(move |view, _, _, cx| view.switch_bus(bus, cx)))
                     }),
                 ))
-                .child(toolbar_switch(palette, px(54.), theme_offset).children(
-                    [("theme-light", Some(ThemeMode::Light), "浅色"), ("theme-dark", Some(ThemeMode::Dark), "深色"), ("theme-system", None, "跟随")].into_iter().map(|(id, mode, label)| {
-                        switch_button(id, self.theme == mode, px(54.), palette).label(label)
+                .child(toolbar_switch(palette, theme_width, theme_offset).children(
+                    [
+                        ("theme-light", Some(ThemeMode::Light), "浅色", gpui_kit::assets::IconName::Sun),
+                        ("theme-dark", Some(ThemeMode::Dark), "深色", gpui_kit::assets::IconName::Moon),
+                        ("theme-system", None, "跟随系统", gpui_kit::assets::IconName::Palette),
+                    ].into_iter().map(|(id, mode, label, icon)| {
+                        let color = rgb(if self.theme == mode { palette.accent } else { palette.ink });
+                        switch_button(id, self.theme == mode, theme_width, palette)
+                            .icon(Icon::new(icon).text_color(color)).accessibility_label(label).tooltip(label)
                             .on_click(cx.listener(move |view, _, window, cx| view.set_theme(mode, window, cx)))
                     }),
                 ))
@@ -809,6 +816,7 @@ impl Sonde {
                         .accessibility_label("设置").tooltip("设置、帮助与关于")
                         .dropdown_menu(move |menu, _, _| {
                             use gpui_kit::component::WindowExt as _;
+
                             menu.item(PopupMenuItem::new("帮助").on_click(|_, window, cx| window.open_dialog(cx, |dialog, _, _| {
                                 dialog.title("Sonde 帮助").child("选择服务，展开对象和接口。可以在右侧发送方法调用或读写属性；底部消息过滤支持 type、iface、member、path、sig、sender、dest、svc、prop 字段。")
                             })))
