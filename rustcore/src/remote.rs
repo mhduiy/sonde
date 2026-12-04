@@ -16,6 +16,9 @@ use tempfile::TempDir;
 use zeroize::Zeroizing;
 use zbus::{Address, address::transport::{Transport, Unixexec}};
 
+mod elevate;
+pub use elevate::{ElevatedConnection, SudoAnswer, answer_timeout};
+
 const ASKPASS_SOCKET: &str = "SONDE_ASKPASS_SOCKET";
 const ASKPASS_NAME: &str = "sonde-ssh-askpass";
 const SERVICE: &str = "org.github.mhduiy.sonde.ssh";

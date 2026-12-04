@@ -3,6 +3,7 @@ mod bus;
 mod busctl;
 mod detail;
 mod remote;
+mod remote_authorization;
 mod feedback;
 mod view;
 mod watch;

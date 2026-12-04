@@ -22,6 +22,7 @@ pub struct Detail {
     form_error: String,
     error: String,
     denied_call: Option<FailedCall>,
+    remote_auth: Option<crate::remote_authorization::Authorization>,
     status: String,
     result: Option<value::Output>,
     tab: value::Tab,
@@ -40,7 +41,7 @@ impl Detail {
             endpoint: Endpoint::local("session"), dest: String::new(), node: None, form: Value::Null,
             fields: HashMap::new(), form_error: String::new(), error: String::new(), status: String::new(),
             result: None, tab: value::Tab::Raw, forced: None, expanded: false, pending: None, poll: None, interval: 0,
-            generation: 0, result_sequence: 0, denied_call: None,
+            generation: 0, result_sequence: 0, denied_call: None, remote_auth: None,
         }
     }
 
@@ -51,6 +52,7 @@ impl Detail {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
+        self.remote_auth = None;
         self.pending = None;
         self.poll = None;
         self.interval = 0;
@@ -163,28 +165,55 @@ impl Detail {
     fn set_poll(&mut self, seconds: u64, cx: &mut Context<Self>) {
         self.poll = None; self.interval = seconds;
         if seconds > 0 {
-            self.send_request(Operation::Read, None, false, cx);
+            self.send_request(Operation::Read, None, None, false, cx);
             self.poll = Some(cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(Duration::from_secs(seconds)).await;
-                if this.update(cx, |view, cx| view.send_request(Operation::Read, None, false, cx)).is_err() { break; }
+                if this.update(cx, |view, cx| view.send_request(Operation::Read, None, None, false, cx)).is_err() { break; }
             }));
         }
         cx.notify();
     }
 
     fn request(&mut self, operation: Operation, cx: &mut Context<Self>) {
-        self.send_request(operation, None, true, cx);
+        self.send_request(operation, None, None, true, cx);
     }
 
-    fn retry_authorized(&mut self, cx: &mut Context<Self>) {
-        if self.pending.is_some() { return; }
-        if let Some(failed) = self.denied_call.take() {
-            self.send_request(failed.operation, Some(failed.form), true, cx);
-        }
+    fn retry_authorized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() || self.remote_auth.is_some() { return; }
+        let Some(failed) = self.denied_call.as_ref() else { return };
+        let Some(session) = self.endpoint.remote.clone() else {
+            let failed = self.denied_call.take().unwrap();
+            self.send_request(failed.operation, Some(failed.form), None, true, cx);
+            return;
+        };
+        if self.endpoint.bus != "system" { return; }
+        let Some(node) = &self.node else { return; };
+        let operation = match failed.operation { Operation::Call => "调用", Operation::Read => "读取", Operation::Write => "写入" };
+        let description = format!("仅本次以 root {operation}\n{}\n{}  {}.{}", self.dest, node.path, node.interface, node.name);
+        let args = (!matches!(failed.operation, Operation::Read)).then(|| serde_json::to_string_pretty(&failed.form).unwrap_or_default());
+        let generation = self.generation;
+        let this = cx.weak_entity();
+        self.remote_auth = Some(crate::remote_authorization::open(session, description, args, move |result, _, cx| {
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != generation { return; }
+                view.remote_auth = None;
+                match result {
+                    Some(Ok(bridge)) => {
+                        if let Some(failed) = view.denied_call.take() {
+                            view.send_request(failed.operation, Some(failed.form), Some(bridge), true, cx);
+                        }
+                    }
+                    Some(Err(error)) => view.error = error,
+                    None => {}
+                }
+                cx.notify();
+            });
+        }, window, cx));
+        cx.notify();
     }
 
-    fn send_request(&mut self, operation: Operation, authorized_form: Option<Value>, user_requested: bool, cx: &mut Context<Self>) {
-        if self.pending.is_some() { return; }
+    fn send_request(&mut self, operation: Operation, authorized_form: Option<Value>, bridge: Option<sondecore::remote::ElevatedConnection>, user_requested: bool, cx: &mut Context<Self>) {
+        if self.pending.is_some() || self.remote_auth.is_some() { return; }
         let Some(node) = self.node.clone() else { return };
         let readable = node.readable();
         if matches!(operation, Operation::Read) && !readable { return; }
@@ -205,7 +234,7 @@ impl Detail {
         let remote = endpoint.remote.is_some();
         let generation = self.generation;
         self.error.clear();
-        if authorized { self.status = "等待系统授权…".into(); }
+        if authorized { self.status = if bridge.is_some() { "正在执行远端授权操作…" } else { "等待系统授权…" }.into(); }
         else if !matches!(operation, Operation::Read) || self.result.is_none() { self.status = "等待返回…".into(); }
         self.pending = Some(cx.spawn(async move |this, cx| {
             let reply = cx.background_spawn(async move {
@@ -214,6 +243,7 @@ impl Detail {
                     else { Some(Inspector::connect(&endpoint)?) };
                 let call = |iface: &str, member: &str, sig: &str, args: &Value| match &inspector {
                     Some(inspector) => inspector.call(&dest, &node.path, iface, member, sig, args),
+                    None if let Some(bridge) = &bridge => bridge.call(&dest, &node.path, iface, member, sig, args),
                     None => crate::authorization::call(&dest, &node.path, iface, member, sig, args),
                 };
                 let read = || -> Result<Vec<Value>, String> {
@@ -228,6 +258,7 @@ impl Detail {
                             {"text":node.interface}, {"text":node.name},
                             {"kind":"variant", "text":node.signature,"items":[{"node":form[0]}]}
                         ]))?;
+                        drop(bridge);
                         if readable {
                             let readback = match &inspector {
                                 Some(inspector) => inspector.read_property(&dest, &node.path, &node.interface, &node.name),
@@ -263,7 +294,8 @@ impl Detail {
                     }
                     Err(error) => {
                         view.status.clear();
-                        if authorized || crate::authorization::applicable(&view.endpoint, &error) {
+                        if (!authorized && view.endpoint.bus == "system" && crate::authorization::denied(&error))
+                            || (authorized && !remote) {
                             view.poll = None;
                             view.interval = 0;
                             view.denied_call = retry_form.take().map(|form| FailedCall { operation, form });
@@ -350,7 +382,7 @@ impl Render for Detail {
                 .when(!node.interface.is_empty(), |meta| meta.child(div().child(node.interface.clone())))
                 .when(!node.signature_label().is_empty(), |meta| meta.child(div().text_color(rgb(palette.accent)).child(node.signature_label()))))
             .children(node.annotations.iter().map(|(k,v)| div().text_xs().child(format!("{k} = {v}"))));
-        let pending = self.pending.is_some();
+        let pending = self.pending.is_some() || self.remote_auth.is_some();
         if node.readable() {
             let weak = cx.weak_entity();
             let poll = if self.interval == 0 { "定时读取".to_owned() } else { format!("每 {} 秒读取", self.interval) };
@@ -382,16 +414,19 @@ impl Render for Detail {
         }
         if method || node.writable() { body = body.children(input.take()); }
         if !self.form_error.is_empty() { body = body.child(div().text_xs().text_color(cx.theme().danger).child(self.form_error.clone())); }
+        if !self.status.is_empty() { body = body.child(div().text_xs().text_color(rgb(palette.muted)).child(self.status.clone())); }
         if !self.error.is_empty() { body = body.child(div().text_xs().text_color(cx.theme().danger).child(self.error.clone())); }
         if let Some(failed) = &self.denied_call {
-            let label = match failed.operation {
-                Operation::Call => "授权后重试调用",
-                Operation::Read => "授权后重试读取",
-                Operation::Write => "授权后重试写入",
+            let label = if self.endpoint.remote.is_some() { "以远端管理员身份重试" } else {
+                match failed.operation {
+                    Operation::Call => "授权后重试调用",
+                    Operation::Read => "授权后重试读取",
+                    Operation::Write => "授权后重试写入",
+                }
             };
             body = body.child(Button::new("authorize-call").small().label(label).disabled(pending)
                 .tooltip("只对刚才失败的操作授权，使用当时的参数")
-                .on_click(cx.listener(|view, _, _, cx| view.retry_authorized(cx))));
+                .on_click(cx.listener(|view, _, window, cx| view.retry_authorized(window, cx))));
         }
         if method || node.readable() {
             body = body.child(div().h(px(240.)).flex_shrink_0().flex().flex_col().gap_2()

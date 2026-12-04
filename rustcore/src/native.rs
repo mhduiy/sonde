@@ -13,6 +13,17 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 // A service may wait for the user to complete its own authorization dialog.
 const USER_CALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+impl crate::remote::ElevatedConnection {
+    pub fn call(&self, dest: &str, path: &str, iface: &str, member: &str, sig: &str, args: &Value) -> Result<Value, String> {
+        super::do_call(&self.connection, dest, path, iface, member, sig, args).map_err(|error| {
+            if error.starts_with("org.") && !error.starts_with("org.freedesktop.DBus.Error.NoReply")
+                && !error.starts_with("org.freedesktop.DBus.Error.Disconnected")
+                && !error.starts_with("org.freedesktop.DBus.Error.Timeout") { error }
+            else { format!("授权操作结果未知，请勿直接重试：{error}") }
+        })
+    }
+}
+
 pub struct Inspector(Connection, Endpoint);
 
 pub(crate) fn connection(endpoint: &Endpoint) -> Result<Connection, String> {
@@ -84,6 +95,17 @@ pub struct Monitor(Arc<AtomicBool>);
 impl Monitor {
     pub fn start(
         endpoint: Endpoint,
+        receive: impl FnMut(&[Value]) -> bool + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn(move || (connection(&endpoint), None), receive)
+    }
+
+    pub fn start_elevated(bridge: crate::remote::ElevatedConnection, receive: impl FnMut(&[Value]) -> bool + Send + 'static) -> io::Result<Self> {
+        Self::spawn(move || (Ok(bridge.connection.clone()), Some(bridge)), receive)
+    }
+
+    fn spawn(
+        connect: impl FnOnce() -> (Result<Connection, String>, Option<crate::remote::ElevatedConnection>) + Send + 'static,
         mut receive: impl FnMut(&[Value]) -> bool + Send + 'static,
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -91,8 +113,10 @@ impl Monitor {
         thread::Builder::new()
             .name("sonde-monitor".into())
             .spawn(move || {
+                if cancelled.load(Ordering::Relaxed) { return; }
+                let (connection, _bridge) = connect();
                 super::monitor_loop(
-                    endpoint,
+                    connection, _bridge.is_some(),
                     |batch| {
                         if !cancelled.load(Ordering::Relaxed) && !receive(batch) {
                             cancelled.store(true, Ordering::Relaxed);

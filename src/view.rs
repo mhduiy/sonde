@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, ThemeMode, TitleBar,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     list::ListItem,
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
@@ -795,7 +795,7 @@ impl Sonde {
                 })
                 .child(toolbar_switch(palette, px(76.), bus_offset).children(
                     [("bus-session", "session", "会话总线"), ("bus-system", "system", "系统总线")].into_iter().map(|(id, bus, label)| {
-                        switch_button(id, self.endpoint.bus == bus, px(76.), palette).label(label)
+                        switch_button(id, self.endpoint.bus == bus, px(76.), palette, cx).label(label)
                             .on_click(cx.listener(move |view, _, _, cx| view.switch_bus(bus, cx)))
                     }),
                 ))
@@ -806,7 +806,7 @@ impl Sonde {
                         ("theme-system", None, "跟随系统", gpui_kit::assets::IconName::Palette),
                     ].into_iter().map(|(id, mode, label, icon)| {
                         let color = rgb(if self.theme == mode { palette.accent } else { palette.ink });
-                        switch_button(id, self.theme == mode, theme_width, palette)
+                        switch_button(id, self.theme == mode, theme_width, palette, cx)
                             .icon(Icon::new(icon).text_color(color)).accessibility_label(label).tooltip(label)
                             .on_click(cx.listener(move |view, _, window, cx| view.set_theme(mode, window, cx)))
                     }),
@@ -831,13 +831,16 @@ impl Sonde {
 }
 
 fn toolbar_switch(palette: Palette, width: Pixels, offset: Pixels) -> Div {
-    div().relative().flex_shrink_0().rounded_lg().border_1().border_color(rgb(palette.line)).bg(rgb(palette.panel)).p_0p5()
-        .child(div().absolute().left(offset + px(3.)).top(px(3.)).w(width).h(px(24.)).rounded_md().bg(rgb(palette.selection)).opacity(0.3))
+    let inset = px(2.);
+    div().relative().flex_shrink_0().rounded_lg().border_1().border_color(rgb(palette.line)).bg(rgb(palette.panel)).p(inset)
+        .child(div().absolute().left(offset + inset).top(inset).w(width).h(px(24.)).rounded_md()
+            .bg(rgb(palette.hover)))
         .flex().items_center()
 }
-fn switch_button(id: &'static str, selected: bool, width: Pixels, palette: Palette) -> Button {
-    Button::new(id).ghost().small().w(width).h(px(24.)).bg(gpui_kit::transparent_black())
-        .text_color(rgb(if selected { palette.accent } else { palette.ink }))
+fn switch_button(id: &'static str, selected: bool, width: Pixels, palette: Palette, cx: &App) -> Button {
+    let foreground = rgb(if selected { palette.accent } else { palette.ink });
+    Button::new(id).custom(ButtonCustomVariant::new(cx).foreground(foreground.into()).active(cx.theme().button_active))
+        .small().w(width).h(px(24.))
 }
 
 impl Render for Sonde {

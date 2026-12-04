@@ -22,6 +22,8 @@ pub struct Watch {
     paused: bool,
     pending: VecDeque<Arc<Row>>,
     monitor: Option<Monitor>,
+    elevated: bool,
+    remote_auth: Option<crate::remote_authorization::Authorization>,
     receive: Option<Task<()>>,
     rows: VecDeque<Arc<Row>>,
     visible: VecDeque<u64>,
@@ -45,6 +47,7 @@ impl Watch {
         Self { endpoint: Endpoint::local("session"), filter, terms: Vec::new(), query: String::new(), resolve: None,
             expanded: false, paused: false, pending: VecDeque::new(), monitor: None, receive: None, rows: VecDeque::new(),
             visible: VecDeque::new(), first: 0, total: 0, scroll: UniformListScrollHandle::new(),
+            elevated: false, remote_auth: None,
             status: "未监听".into(), generation: 0, layout_sequence: 0, _filter: subscription }
     }
 
@@ -52,7 +55,7 @@ impl Watch {
 
     pub fn set_endpoint(&mut self, endpoint: &Endpoint, cx: &mut Context<Self>) {
         if &self.endpoint == endpoint { return; }
-        let restart = self.monitor.is_some();
+        let restart = self.monitor.is_some() && !self.elevated;
         self.stop(cx);
         self.endpoint = endpoint.clone();
         self.generation = self.generation.wrapping_add(1);
@@ -204,20 +207,53 @@ impl Watch {
     }
 
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        self.start_on(None, cx);
+    }
+
+    fn authorize_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.endpoint.bus != "system" || self.elevated || self.remote_auth.is_some() { return; }
+        let Some(session) = self.endpoint.remote.clone() else { return };
+        let this = cx.weak_entity();
+        let generation = self.generation;
+        self.remote_auth = Some(crate::remote_authorization::open(session,
+            "以 root 监听远端系统总线。可看到方法调用、返回值和信号，直到停止监听。".into(), None,
+            move |result, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    if view.generation != generation { return; }
+                    view.remote_auth = None;
+                    match result {
+                        Some(Ok(bridge)) => { view.stop(cx); view.start_on(Some(bridge), cx); }
+                        Some(Err(error)) => crate::feedback::notice(error, window, cx),
+                        None => {}
+                    }
+                    cx.notify();
+                });
+            }, window, cx));
+        cx.notify();
+    }
+
+    fn start_on(&mut self, bridge: Option<sondecore::remote::ElevatedConnection>, cx: &mut Context<Self>) {
         if self.monitor.is_some() { return; }
         self.expand(true, cx);
         self.paused = false;
         let (sender, receiver) = async_channel::bounded(8);
         let generation = self.generation;
-        match Monitor::start(self.endpoint.clone(), move |batch| {
+        let elevated = bridge.is_some();
+        let receive = move |batch: &[Value]| {
             let rows = batch.iter().map(|value| if value["type"] == "notice" {
                 Err(SharedString::from(field(value, "member").to_owned()))
             } else { Ok(Arc::new(Row::new(value))) }).collect::<Vec<_>>();
             sender.send_blocking(rows).is_ok()
-        }) {
+        };
+        let monitor = match bridge {
+            Some(bridge) => Monitor::start_elevated(bridge, receive),
+            None => Monitor::start(self.endpoint.clone(), receive),
+        };
+        match monitor {
             Ok(monitor) => {
                 self.monitor = Some(monitor);
-                self.status = "监听中".into();
+                self.elevated = elevated;
+                self.status = "正在连接监听…".into();
                 self.receive = Some(cx.spawn(async move |this, cx| {
                     while let Ok(batch) = receiver.recv().await {
                         if this.update(cx, |view, cx| {
@@ -227,7 +263,10 @@ impl Watch {
                     let _ = this.update(cx, |view, cx| {
                         if view.generation != generation { return; }
                         view.monitor = None;
-                        if view.status == "监听中" { view.status = "监听连接已关闭".into(); }
+                        view.elevated = false;
+                        if matches!(view.status.as_ref(), "正在连接监听…" | "全量监听" | "全量监听 · 远端管理员") {
+                            view.status = "监听连接已关闭".into();
+                        }
                         cx.notify();
                     });
                 }));
@@ -240,6 +279,8 @@ impl Watch {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.monitor = None;
         self.receive = None;
+        self.remote_auth = None;
+        self.elevated = false;
         self.resume();
         self.status = "已停止".into();
         cx.notify();
@@ -376,6 +417,9 @@ impl Render for Watch {
                 .child(Button::new("watch").small().label(if watching { "停止监听" } else { "开始监听" })
                     .map(|button| if watching { button } else { button.primary() })
                     .on_click(cx.listener(|view, _, _, cx| if view.monitor.is_some() { view.stop(cx) } else { view.start(cx) })))
+                .when(self.endpoint.bus == "system" && self.endpoint.remote.is_some() && !self.elevated, |bar| bar.child(
+                    Button::new("authorize-monitor").small().label("授权全量监听").disabled(self.remote_auth.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| view.authorize_monitor(window, cx)))))
                 .child(div().flex_1().min_w_0().child(self.filter_input(palette, cx)))
                 .child(Button::new("pause-watch").ghost().small().disabled(!watching).label(if self.paused { "继续" } else { "暂停" })
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -390,7 +434,7 @@ impl Render for Watch {
                 div().flex_1().min_h_0().flex().flex_col().with_animation(("watch-content", self.layout_sequence), Animation::new(Duration::from_millis(180)),
                     |content, progress| content.opacity(progress))
                     .child(div().text_xs().px_3().py_1().text_color(rgb(palette.muted))
-                        .child(if self.paused { format!("已暂停 · 缓冲 {} 条", self.pending.len()).into() } else { self.status.clone() }))
+                        .child(if self.paused { format!("{} · 已暂停 · 缓冲 {} 条", self.status, self.pending.len()).into() } else { self.status.clone() }))
                     .child(traffic().h(px(27.)).flex_shrink_0().bg(rgb(palette.panel)).text_xs().font_semibold().text_color(rgb(palette.muted))
                         .children(["时间 (UTC)", "类型", "发送方", "接收方", "消息", "对象路径"].into_iter().enumerate().map(|(i, label)| cell(i).child(label))))
                     .child(div().min_h_0().flex_1().overflow_hidden().child(if self.visible.is_empty() {

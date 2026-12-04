@@ -227,35 +227,37 @@ fn do_call(
     })
 }
 
-fn monitor_loop(endpoint: remote::Endpoint, mut emit: impl FnMut(&[J]), stop: Arc<AtomicBool>) {
-    let conn = match native::connection(&endpoint) {
+fn monitor_loop(conn: Result<Connection, String>, elevated: bool, mut emit: impl FnMut(&[J]), stop: Arc<AtomicBool>) {
+    let conn = match conn {
         Ok(conn) => conn,
-        Err(e) => {
-            emit(&[notice("error", &format!("连接总线失败: {e}"))]);
-            return;
-        }
+        Err(e) => { emit(&[notice("error", &format!("连接总线失败: {e}"))]); return; }
     };
 
-    // 先尝试成为总线监视器，拿到全量消息（含方法调用与返回）
-    let became_monitor = conn
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus.Monitoring"),
-            "BecomeMonitor",
-            &(&[] as &[&str], 0u32),
-        )
-        .is_ok();
+    let become_monitor = async_io::block_on(async {
+        let request = conn.inner().call_method(
+            Some("org.freedesktop.DBus"), "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus.Monitoring"), "BecomeMonitor", &(&[] as &[&str], 0u32),
+        );
+        future::or(async { Some(request.await.map_err(|error| error.to_string())) }, async {
+            let mut tick = Timer::interval(Duration::from_millis(80));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if stop.load(Ordering::Relaxed) { return None; }
+                if std::time::Instant::now() >= deadline { return Some(Err("注册监听超时".into())); }
+                tick.next().await;
+            }
+        }).await
+    });
+    let Some(become_monitor) = become_monitor else { return };
+    if stop.load(Ordering::Relaxed) { return; }
 
-    let iter = if became_monitor {
-        MessageIterator::from(conn)
-    } else {
+    let iter = if let Err(error) = become_monitor {
+        if elevated {
+            emit(&[notice("error", &format!("远端管理员无法全量监听：{error}"))]);
+            return;
+        }
         // 降级：只能收到广播信号。系统总线上非特权用户走的就是这条路。
-        emit(&[notice(
-            "warn",
-            "无法成为总线监视器（权限不足），已降级为仅监听广播信号：\n\
-             方法调用与返回不可见。若需系统总线全量监控，请安装 D-Bus 策略文件或提权运行。",
-        )]);
+        emit(&[notice("warn", &format!("仅监听广播信号 · 无法全量监听：{error}"))]);
         match MessageIterator::for_match_rule(
             zbus::MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
@@ -269,6 +271,9 @@ fn monitor_loop(endpoint: remote::Endpoint, mut emit: impl FnMut(&[J]), stop: Ar
                 return;
             }
         }
+    } else {
+        emit(&[notice("ready", if elevated { "全量监听 · 远端管理员" } else { "全量监听" })]);
+        MessageIterator::from(conn)
     };
 
     let mut buf: Vec<J> = Vec::with_capacity(256);

@@ -1,3 +1,10 @@
+sonde (0.2.8) unstable; urgency=medium
+
+  * Add remote sudo authorization for full system bus monitoring and single operations.
+  * Center toolbar selection fills and remove hover fills from bus and theme switches.
+
+ -- zhangkun <zhangkun2@uniontech.com>  Fri, 04 Dec 2026 17:57:18 +0800
+
 sonde (0.2.7) unstable; urgency=medium
 
   * Restore message rows in the expanded monitor panel.
