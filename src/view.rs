@@ -1,5 +1,8 @@
+use std::time::Duration;
+
+use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::{
-    ActiveTheme, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, ThemeMode, TitleBar,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     list::ListItem,
@@ -44,6 +47,9 @@ pub struct Sonde {
     denied_root: bool,
     tree_auth_error: String,
     load_tree: Option<Task<()>>,
+    main_layout: Entity<gpui_kit::component::resizable::ResizableState>,
+    watch_resize: Option<Task<()>>,
+    watch_resize_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -53,6 +59,8 @@ impl Sonde {
         let service_filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤服务"));
         let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤对象树"));
         let tree = cx.new(|cx| TreeState::new(cx));
+        let main_layout = cx.new(|_| gpui_kit::component::resizable::ResizableState::default());
+        let watch_resize = None;
         let detail = cx.new(|cx| Detail::new(window, cx));
         let remote_form = cx.new(|cx| RemoteForm::new(window, cx));
         detail.update(cx, |detail, _| detail.output_options(options.force_tab.clone(), options.expand_json));
@@ -92,9 +100,30 @@ impl Sonde {
             cx.subscribe_in(&tree_filter, window, |view, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) { view.rebuild_tree(None, cx); }
             }),
-            cx.subscribe_in(&watch, window, |view, _, event, _, cx| match event {
+            cx.subscribe_in(&watch, window, |view, _, event, window, cx| match event {
                 WatchEvent::Jump(name) => view.select_service(name.clone(), cx),
-                WatchEvent::Layout => cx.notify(),
+                WatchEvent::Layout => {
+                    let generation = view.watch_resize_generation.wrapping_add(1);
+                    view.watch_resize_generation = generation;
+                    view.watch_resize = None;
+                    let target = if view.watch.read(cx).expanded() { px(278.) } else { px(44.) };
+                    let start = view.main_layout.read(cx).sizes().get(1).copied().unwrap_or(target);
+                    let executor = cx.background_executor().clone();
+                    view.watch_resize = Some(cx.spawn_in(window, async move |this, cx| {
+                        for step in 1..=12 {
+                            executor.timer(Duration::from_millis(15)).await;
+                            let height = start + (target - start) * (step as f32 / 12.);
+                            let _ = cx.update(|window, cx| {
+                                let _ = this.update(cx, |view, cx| {
+                                    if view.watch_resize_generation != generation { return; }
+                                    view.main_layout.update(cx, |layout, cx| layout.resize_panel(1, height, window, cx));
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    }));
+                    cx.notify();
+                }
             }),
             cx.subscribe(&remote_form, |view, _, event, cx| {
                 let endpoint = match event {
@@ -114,11 +143,14 @@ impl Sonde {
             selection_generation: 0,
             theme: options.theme,
             service_info: Value::Null,
+            watch_resize,
+            watch_resize_generation: 0,
             object: None,
             rendered_tree: Vec::new(),
             tree_filter,
             compact: true,
             detail,
+            main_layout,
             watch,
             services_task: None,
             action_task: None,
@@ -731,17 +763,19 @@ impl Sonde {
         self.theme = mode;
         gpui_kit::component::Theme::change(mode.unwrap_or_else(|| window.appearance().into()), Some(window), cx);
         feedback::style(cx);
+        cx.notify();
     }
 
-    fn title_bar(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = cx.weak_entity();
-        let settings = view.clone();
-        let label = if self.endpoint.bus == "system" { "系统总线" } else { "会话总线" };
+    fn title_bar(&self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bus_offset = transition("bus-highlight", if self.endpoint.bus == "system" { px(76.) } else { px(0.) },
+            Transition::new(Duration::from_millis(150)), window, cx);
+        let theme_offset = transition("theme-highlight", match self.theme {
+            Some(ThemeMode::Light) => px(0.), Some(ThemeMode::Dark) => px(54.), None => px(108.),
+        }, Transition::new(Duration::from_millis(150)), window, cx);
         TitleBar::new().h(px(49.)).pl_4().bg(rgb(palette.canvas)).border_color(rgb(palette.line))
             .child(div().flex().flex_1().min_w_0().h_full().items_center().gap_3().pr_2()
                 .child(img(crate::app_icon(cx).clone()).size(px(27.)).flex_shrink_0())
                 .child(div().font_semibold().text_size(px(19.)).text_color(rgb(palette.ink)).child("Sonde"))
-                .child(div().text_size(px(12.)).text_color(rgb(palette.muted)).child("D-Bus 观察台"))
                 .child(div().flex_1())
                 .child(Button::new("remote-connect").small().label(self.endpoint.label())
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -758,34 +792,44 @@ impl Sonde {
                                 view.change_endpoint(Endpoint::local(&view.endpoint.bus), cx);
                             })))
                 })
-                .child(Button::new("bus-select").small().label(label).dropdown_menu(move |menu, _, _| {
-                    let item = |bus: &'static str, text| {
-                        let view = view.clone();
-                        PopupMenuItem::new(text).on_click(move |_, _, cx| { let _ = view.update(cx, |view, cx| view.switch_bus(bus, cx)); })
-                    };
-                    menu.item(item("session", "会话总线 / session")).item(item("system", "系统总线 / system"))
-                }))
-                .child(Button::new("app-menu").ghost().small().label("⋯").dropdown_menu(move |menu, _, _| {
-                    use gpui_kit::component::{ThemeMode, WindowExt as _};
-                    let item = |label, mode| {
-                        let view = settings.clone();
-                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |view, cx| view.set_theme(mode, window, cx));
-                        })
-                    };
-                    menu.item(item("浅色", Some(ThemeMode::Light)))
-                        .item(item("深色", Some(ThemeMode::Dark)))
-                        .item(item("跟随系统", None))
-                        .item(PopupMenuItem::new("帮助").on_click(|_, window, cx| window.open_dialog(cx, |dialog, _, _| {
-                            dialog.title("Sonde 帮助").child("选择服务，展开对象和接口。可以在右侧发送方法调用或读写属性；底部消息过滤支持 type、iface、member、path、sig、sender、dest、svc、prop 字段。")
-                        })))
-                        .separator()
-                        .item(PopupMenuItem::new("关于 Sonde").on_click(|_, window, cx| window.open_dialog(cx, |dialog, _, _| {
-                            dialog.title("Sonde").child("D-Bus 观察台 · 浏览、调用和监听 Linux D-Bus 服务")
-                        })))
-                        .item(PopupMenuItem::new("退出").on_click(|_, window, _| window.remove_window()))
-                })))
+                .child(toolbar_switch(palette, px(76.), bus_offset).children(
+                    [("bus-session", "session", "会话总线"), ("bus-system", "system", "系统总线")].into_iter().map(|(id, bus, label)| {
+                        switch_button(id, self.endpoint.bus == bus, px(76.), palette).label(label)
+                            .on_click(cx.listener(move |view, _, _, cx| view.switch_bus(bus, cx)))
+                    }),
+                ))
+                .child(toolbar_switch(palette, px(54.), theme_offset).children(
+                    [("theme-light", Some(ThemeMode::Light), "浅色"), ("theme-dark", Some(ThemeMode::Dark), "深色"), ("theme-system", None, "跟随")].into_iter().map(|(id, mode, label)| {
+                        switch_button(id, self.theme == mode, px(54.), palette).label(label)
+                            .on_click(cx.listener(move |view, _, window, cx| view.set_theme(mode, window, cx)))
+                    }),
+                ))
+                .child(div().ml_3().pl_3().flex_shrink_0().border_l_1().border_color(rgb(palette.line)).child(
+                    Button::new("app-menu").ghost().small().icon(gpui_kit::assets::IconName::Settings)
+                        .accessibility_label("设置").tooltip("设置、帮助与关于")
+                        .dropdown_menu(move |menu, _, _| {
+                            use gpui_kit::component::WindowExt as _;
+                            menu.item(PopupMenuItem::new("帮助").on_click(|_, window, cx| window.open_dialog(cx, |dialog, _, _| {
+                                dialog.title("Sonde 帮助").child("选择服务，展开对象和接口。可以在右侧发送方法调用或读写属性；底部消息过滤支持 type、iface、member、path、sig、sender、dest、svc、prop 字段。")
+                            })))
+                            .separator()
+                            .item(PopupMenuItem::new("关于 Sonde").on_click(|_, window, cx| window.open_dialog(cx, |dialog, _, _| {
+                                dialog.title("Sonde").child("D-Bus 观察台 · 浏览、调用和监听 Linux D-Bus 服务")
+                            })))
+                            .item(PopupMenuItem::new("退出").on_click(|_, window, _| window.remove_window()))
+                        }),
+                )))
     }
+}
+
+fn toolbar_switch(palette: Palette, width: Pixels, offset: Pixels) -> Div {
+    div().relative().flex_shrink_0().rounded_lg().border_1().border_color(rgb(palette.line)).bg(rgb(palette.panel)).p_0p5()
+        .child(div().absolute().left(offset + px(3.)).top(px(3.)).w(width).h(px(24.)).rounded_md().bg(rgb(palette.selection)).opacity(0.3))
+        .flex().items_center()
+}
+fn switch_button(id: &'static str, selected: bool, width: Pixels, palette: Palette) -> Button {
+    Button::new(id).ghost().small().w(width).h(px(24.)).bg(gpui_kit::transparent_black())
+        .text_color(rgb(if selected { palette.accent } else { palette.ink }))
 }
 
 impl Render for Sonde {
@@ -799,18 +843,17 @@ impl Render for Sonde {
         div().relative().size_full().flex().flex_col().bg(rgb(palette.canvas)).text_color(rgb(palette.ink))
             .rounded_tl(radii.top_left).rounded_tr(radii.top_right)
             .rounded_bl(radii.bottom_left).rounded_br(radii.bottom_right)
-            .child(self.title_bar(palette, cx))
+            .child(self.title_bar(palette, window, cx))
             .when(self.remote_form.read(cx).visible(), |root| root.child(
                 div().flex_1().min_h_0().overflow_hidden().child(self.remote_form.clone())
             ))
             .when(!self.remote_form.read(cx).visible(), |root| root
                 .child(div().flex_1().min_h_0().overflow_hidden().child(
-                    v_resizable("main")
+                    v_resizable("main").with_state(&self.main_layout)
                         .child(resizable_panel().size_range(px(150.)..Pixels::MAX).child(self.browse_panes(palette, cx)))
-                        .child(resizable_panel().size(px(278.)).size_range(px(140.)..Pixels::MAX).fixed()
-                            .visible(self.watch.read(cx).expanded()).child(self.watch.clone())),
-                ))
-                .when(!self.watch.read(cx).expanded(), |root| root.child(div().h(px(44.)).flex_shrink_0().child(self.watch.clone()))))
+                        .child(resizable_panel().size(if self.watch.read(cx).expanded() { px(278.) } else { px(44.) }).size_range(px(44.)..Pixels::MAX).fixed()
+                            .child(self.watch.clone())),
+                )))
     }
 }
 

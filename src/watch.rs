@@ -31,6 +31,7 @@ pub struct Watch {
     status: SharedString,
     _filter: Subscription,
     generation: u64,
+    layout_sequence: u64,
 }
 
 impl Watch {
@@ -42,10 +43,9 @@ impl Watch {
             _ => {}
         });
         Self { endpoint: Endpoint::local("session"), filter, terms: Vec::new(), query: String::new(), resolve: None,
-            expanded: false, paused: false, monitor: None, receive: None, rows: VecDeque::new(),
-            pending: VecDeque::new(),
+            expanded: false, paused: false, pending: VecDeque::new(), monitor: None, receive: None, rows: VecDeque::new(),
             visible: VecDeque::new(), first: 0, total: 0, scroll: UniformListScrollHandle::new(),
-            status: "未监听".into(), generation: 0, _filter: subscription }
+            status: "未监听".into(), generation: 0, layout_sequence: 0, _filter: subscription }
     }
 
     pub fn expanded(&self) -> bool { self.expanded }
@@ -197,6 +197,7 @@ impl Watch {
     fn expand(&mut self, expanded: bool, cx: &mut Context<Self>) {
         if self.expanded != expanded {
             self.expanded = expanded;
+            if expanded { self.layout_sequence = self.layout_sequence.wrapping_add(1); }
             cx.emit(WatchEvent::Layout);
             cx.notify();
         }
@@ -385,36 +386,38 @@ impl Render for Watch {
                 .child(div().flex_shrink_0().flex().items_center().gap_2().text_xs().text_color(rgb(palette.muted))
                     .child(dot(if watching && !self.paused { palette.live } else { palette.muted }))
                     .child(format!("显示 {} / 收到 {}", self.visible.len(), self.total))))
-            .when(expanded, |pane| pane
-                .child(div().text_xs().px_3().py_1().text_color(rgb(palette.muted)).child(if self.paused { format!("已暂停 · 缓冲 {} 条", self.pending.len()).into() } else { self.status.clone() }))
-                .child(traffic().h(px(27.)).flex_shrink_0().bg(rgb(palette.panel)).text_xs().font_semibold().text_color(rgb(palette.muted))
-                    .children(["时间 (UTC)", "类型", "发送方", "接收方", "消息", "对象路径"].into_iter().enumerate().map(|(i, label)| cell(i).child(label))))
-                .child(div().min_h_0().flex_1().overflow_hidden().child(if self.visible.is_empty() {
-                    empty_message(if !watching { "点击「开始监听」查看实时消息。" } else if self.query.is_empty() { "等待会话总线上的消息…" } else { "没有符合过滤条件的消息。" }, palette).into_any_element()
-                } else {
-                    uniform_list("messages", self.visible.len(), move |range, _, cx| {
-                        let Some(entity) = view.upgrade() else { return Vec::new() };
-                        let monitor = entity.read(cx);
-                        range.filter_map(|index| {
-                            let id = *monitor.visible.get(index)?;
-                            let row = monitor.rows.get((id - monitor.first) as usize)?;
-                            let selected = row.clone();
-                            let view_for_click = view.clone();
-                            Some(traffic().id(id as usize).h(px(24.)).font_family(mono.clone()).text_size(px(11.))
-                                .when(index % 2 == 1, |row| row.bg(rgb(palette.panel)))
-                                .hover(|row| row.bg(rgb(palette.selection))).cursor_pointer()
-                                .on_click(move |_, window, cx| {
-                                    Watch::show_message(selected.clone(), view_for_click.clone(), window, cx);
-                                })
-                                .child(cell(0).text_color(rgb(palette.muted)).child(row.time.clone()))
-                                .child(cell(1).child(tag(row.kind.as_str(), palette)))
-                                .child(cell(2).child(endpoint(id, "sender", &row.sender, &view, palette)))
-                                .child(cell(3).child(endpoint(id, "dest", &row.destination, &view, palette)))
-                                .child(cell(4).child(row.member.clone()))
-                                .child(cell(5).text_color(rgb(palette.muted)).child(row.path.clone())))
-                        }).collect()
-                    }).track_scroll(&self.scroll).size_full().into_any_element()
-                })))
+            .when(expanded, |pane| pane.child(
+                div().flex().flex_col().with_animation(("watch-content", self.layout_sequence), Animation::new(Duration::from_millis(180)),
+                    |content, progress| content.opacity(progress))
+                    .child(div().text_xs().px_3().py_1().text_color(rgb(palette.muted))
+                        .child(if self.paused { format!("已暂停 · 缓冲 {} 条", self.pending.len()).into() } else { self.status.clone() }))
+                    .child(traffic().h(px(27.)).flex_shrink_0().bg(rgb(palette.panel)).text_xs().font_semibold().text_color(rgb(palette.muted))
+                        .children(["时间 (UTC)", "类型", "发送方", "接收方", "消息", "对象路径"].into_iter().enumerate().map(|(i, label)| cell(i).child(label))))
+                    .child(div().min_h_0().flex_1().overflow_hidden().child(if self.visible.is_empty() {
+                        empty_message(if !watching { "点击「开始监听」查看实时消息。" } else if self.query.is_empty() { "等待会话总线上的消息…" } else { "没有符合过滤条件的消息。" }, palette).into_any_element()
+                    } else {
+                        uniform_list("messages", self.visible.len(), move |range, _, cx| {
+                            let Some(entity) = view.upgrade() else { return Vec::new() };
+                            let monitor = entity.read(cx);
+                            range.filter_map(|index| {
+                                let id = *monitor.visible.get(index)?;
+                                let row = monitor.rows.get((id - monitor.first) as usize)?;
+                                let selected = row.clone();
+                                let view_for_click = view.clone();
+                                Some(traffic().id(id as usize).h(px(24.)).font_family(mono.clone()).text_size(px(11.))
+                                    .when(index % 2 == 1, |row| row.bg(rgb(palette.panel)))
+                                    .hover(|row| row.bg(rgb(palette.selection))).cursor_pointer()
+                                    .on_click(move |_, window, cx| Watch::show_message(selected.clone(), view_for_click.clone(), window, cx))
+                                    .child(cell(0).text_color(rgb(palette.muted)).child(row.time.clone()))
+                                    .child(cell(1).child(tag(row.kind.as_str(), palette)))
+                                    .child(cell(2).child(endpoint(id, "sender", &row.sender, &view, palette)))
+                                    .child(cell(3).child(endpoint(id, "dest", &row.destination, &view, palette)))
+                                    .child(cell(4).child(row.member.clone()))
+                                    .child(cell(5).text_color(rgb(palette.muted)).child(row.path.clone())))
+                            }).collect()
+                        }).track_scroll(&self.scroll).size_full().into_any_element()
+                    }))
+            ))
     }
 }
 

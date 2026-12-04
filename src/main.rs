@@ -189,7 +189,7 @@ fn run() -> Result<(), String> {
         let bounds = Bounds::centered(None, size(px(options.size.0), px(options.size.1)), cx);
         open_window(
             WindowOptions {
-                titlebar: Some(TitlebarOptions { title: Some("Sonde — D-Bus 观察台".into()), ..TitleBar::title_bar_options() }),
+                titlebar: Some(TitlebarOptions { title: Some("Sonde".into()), ..TitleBar::title_bar_options() }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(620.), px(400.))),
                 window_decorations: Some(WindowDecorations::Client),

@@ -1,6 +1,6 @@
-use std::{collections::BTreeSet, hash::{DefaultHasher, Hash, Hasher}, path::PathBuf, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::BTreeSet, hash::{DefaultHasher, Hash, Hasher}, path::PathBuf, rc::Rc};
 
-use gpui_kit::{*, prelude::FluentBuilder as _, component::{ActiveTheme as _, Sizable as _, StyledExt as _, WindowExt as _, button::{Button, ButtonVariants as _}, input::{Editor, EditorState}, menu::{ContextMenuExt, PopupMenuItem}}};
+use gpui_kit::{*, prelude::FluentBuilder as _, component::{ActiveTheme as _, Sizable as _, StyledExt as _, WindowExt as _, button::{Button, ButtonVariants as _}, input::{Editor, EditorState, Textarea, TextareaState}, menu::{ContextMenuExt, PopupMenuItem}}};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +27,15 @@ pub struct Output {
 struct Table {
     columns: Vec<String>,
     rows: Vec<Vec<String>>,
+    widths: Rc<RefCell<Vec<f32>>>,
+}
+
+#[derive(Clone)]
+struct ResizeColumn { index: usize, start_x: Rc<Cell<f32>>, start_width: f32 }
+struct ResizePreview;
+
+impl Render for ResizePreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { Empty }
 }
 
 impl Output {
@@ -64,7 +73,7 @@ impl Output {
                         dialog.title(tab.label()).centered().w(width).child(output.content(tab, height, "large-output", window, cx))
                     });
                 })))
-            .child(self.content(tab, px(185.), "output", window, cx))
+            .child(div().min_w_0().h(px(185.)).p_2().child(self.content(tab, px(169.), "output", window, cx)))
     }
 
     fn copy_text(&self, tab: Tab) -> SharedString {
@@ -89,9 +98,14 @@ impl Output {
         let mut hash = DefaultHasher::new();
         text.hash(&mut hash);
         let id = SharedString::from(format!("{key}/{tab:?}/{:x}", hash.finish()));
+        if tab == Tab::Raw {
+            let state = window.use_keyed_state(id, cx, |window, cx| {
+                TextareaState::new(window, cx).default_value(text)
+            });
+            return Textarea::new(&state).readonly(true).h(height).aria_label(tab.label()).into_any_element();
+        }
         let editor = window.use_keyed_state(id, cx, |window, cx| {
-            EditorState::new(window, cx).language(if tab == Tab::Json { "json" } else { "text" })
-                .line_number(tab == Tab::Json).default_value(text)
+            EditorState::new(window, cx).language("json").line_number(true).default_value(text)
         });
         Editor::new(&editor).readonly(true).h(height).aria_label(tab.label()).into_any_element()
     }
@@ -101,13 +115,24 @@ impl Table {
     fn new(value: &Value) -> Option<Self> {
         let text = |item: &Value| item.as_str().map(str::to_owned).unwrap_or_else(|| item.to_string());
         if let Some(object) = value.as_object() && !object.is_empty() && object.values().all(|value| !value.is_object() && !value.is_array()) {
-            return Some(Self { columns: vec!["键".into(), "值".into()], rows: object.iter().map(|(k, v)| vec![k.clone(), text(v)]).collect() });
+            let columns = vec!["键".into(), "值".into()];
+            let rows: Vec<_> = object.iter().map(|(k, v)| vec![k.clone(), text(v)]).collect();
+            return Some(Self::with_widths(columns, rows));
         }
         let rows = value.as_array()?;
         if rows.is_empty() || rows.iter().any(|row| !row.is_object()) { return None; }
         let columns: Vec<_> = rows.iter().flat_map(|row| row.as_object().unwrap().keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect();
         if columns.is_empty() { return None; }
-        Some(Self { rows: rows.iter().map(|row| columns.iter().map(|col| row.get(col).map(&text).unwrap_or_default()).collect()).collect(), columns })
+        let rows = rows.iter().map(|row| columns.iter().map(|col| row.get(col).map(&text).unwrap_or_default()).collect()).collect();
+        Some(Self::with_widths(columns, rows))
+    }
+
+    fn with_widths(columns: Vec<String>, rows: Vec<Vec<String>>) -> Self {
+        let widths = columns.iter().enumerate().map(|(index, name)| {
+            let content = rows.iter().filter_map(|row| row.get(index)).map(String::len).max().unwrap_or(0);
+            (name.len().max(content) as f32 * 7.5 + 32.).clamp(88., 320.)
+        }).collect();
+        Self { columns, rows, widths: Rc::new(RefCell::new(widths)) }
     }
 
     fn tsv(&self) -> String {
@@ -117,20 +142,42 @@ impl Table {
     fn render(&self, key: &'static str, height: Pixels, cx: &App) -> impl IntoElement {
         let border = cx.theme().border;
         let row_back = cx.theme().secondary;
-        let head = div().flex().bg(row_back).font_semibold().children(self.columns.iter().map(|name| {
-            table_cell(border).child(name.clone())
-        }));
+        let widths = self.widths.borrow().clone();
+        let width = widths.iter().sum::<f32>();
+        let mut head = div().flex().bg(row_back).font_semibold();
+        for (index, name) in self.columns.iter().enumerate() {
+            let width = widths[index];
+            let drag = ResizeColumn { index, start_x: Rc::new(Cell::new(0.)), start_width: width };
+            let cell = div().relative().flex_1().min_w(px(width)).h(px(27.))
+                .child(table_cell(border).w_full().child(name.clone()))
+                .child(gpui_kit::component::resizable::resize_handle(("table-column", index), Axis::Horizontal)
+                    .inside(gpui_kit::component::resizable::HandleEdge::Trailing)
+                    .on_drag(drag, |drag, _, window, cx| {
+                        drag.start_x.set(window.mouse_position().x.as_f32());
+                        cx.new(|_| ResizePreview)
+                    }));
+            head = head.child(cell);
+        }
         let tsv = SharedString::from(self.tsv());
+        let resize_widths = self.widths.clone();
         div().id(key).h(height).min_w_0().overflow_scroll().text_xs().border_1().border_color(border).rounded_md()
-            .child(div().w(px(155. * self.columns.len() as f32)).child(head).children(self.rows.iter().enumerate().map(|(index, row)| {
+            .on_drag_move(move |event: &DragMoveEvent<ResizeColumn>, window, cx| {
+                let drag = event.drag(cx).clone();
+                if let Some(width) = resize_widths.borrow_mut().get_mut(drag.index) {
+                    *width = (drag.start_width + event.event.position.x.as_f32() - drag.start_x.get()).max(48.);
+                    window.refresh();
+                }
+            })
+            .child(div().w_full().min_w(px(width)).child(head).children(self.rows.iter().enumerate().map(|(index, row)| {
                 let row_copy = SharedString::from(row.join("\t"));
                 div().id(("value-row", index)).flex().when(index % 2 == 1, |row| row.bg(row_back))
                     .children(row.iter().enumerate().map(|(column, text)| {
                         let cell = SharedString::from(text.clone());
-                        let row = row_copy.clone();
+                        let copy_row = row_copy.clone();
                         let all = tsv.clone();
-                        table_cell(border).id(("value-column", column)).context_menu(move |menu, _, _| {
-                            menu.item(copy_item("复制单元格", cell.clone())).item(copy_item("复制行", row.clone())).item(copy_item("复制整表", all.clone()))
+                        let width = widths[column];
+                        table_cell(border).flex_1().min_w(px(width)).id(("value-column", column)).context_menu(move |menu, _, _| {
+                            menu.item(copy_item("复制单元格", cell.clone())).item(copy_item("复制行", copy_row.clone())).item(copy_item("复制整表", all.clone()))
                         }).when_some(image_path(text), |cell, path| cell.child(img(path).w(px(28.)).h(px(18.)).object_fit(ObjectFit::Contain)))
                             .child(gpui_kit::component::text::TextView::html("cell-text", escape_html(text)).selectable(true).text_xs())
                     }))

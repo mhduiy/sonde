@@ -31,6 +31,7 @@ pub struct Detail {
     poll: Option<Task<()>>,
     interval: u64,
     generation: u64,
+    result_sequence: u64,
 }
 
 impl Detail {
@@ -39,8 +40,7 @@ impl Detail {
             endpoint: Endpoint::local("session"), dest: String::new(), node: None, form: Value::Null,
             fields: HashMap::new(), form_error: String::new(), error: String::new(), status: String::new(),
             result: None, tab: value::Tab::Raw, forced: None, expanded: false, pending: None, poll: None, interval: 0,
-            generation: 0,
-            denied_call: None,
+            generation: 0, result_sequence: 0, denied_call: None,
         }
     }
 
@@ -257,6 +257,7 @@ impl Detail {
                             if view.result.is_none() || !result.available(view.tab) {
                                 view.tab = view.forced.filter(|tab| result.available(*tab)).unwrap_or_else(|| result.preferred(view.expanded));
                             }
+                            view.result_sequence = view.result_sequence.wrapping_add(1);
                             view.result = Some(result);
                         }
                     }
@@ -379,7 +380,7 @@ impl Render for Detail {
                     .child(Button::new("copy-args").ghost().small().label("复制参数")
                         .on_click(cx.listener(|view, _, window, cx| { view.commit_fields(cx); crate::feedback::copy(view.form.to_string(), window, cx); })))));
         }
-        if method { body = body.children(input.take()); }
+        if method || node.writable() { body = body.children(input.take()); }
         if !self.form_error.is_empty() { body = body.child(div().text_xs().text_color(cx.theme().danger).child(self.form_error.clone())); }
         if !self.error.is_empty() { body = body.child(div().text_xs().text_color(cx.theme().danger).child(self.error.clone())); }
         if let Some(failed) = &self.denied_call {
@@ -392,17 +393,22 @@ impl Render for Detail {
                 .tooltip("只对刚才失败的操作授权，使用当时的参数")
                 .on_click(cx.listener(|view, _, _, cx| view.retry_authorized(cx))));
         }
-        if !self.status.is_empty() { body = body.child(div().text_xs().text_color(rgb(palette.muted)).child(self.status.clone())); }
-        if let Some(output) = &self.result {
-            let mut tabs = div().flex().flex_wrap().gap_1();
-            for tab in value::Tab::ALL {
-                tabs = tabs.child(Button::new(tab.label()).small().label(tab.label()).disabled(!output.available(tab))
-                    .map(|button| if self.tab == tab { button.primary() } else { button.ghost() })
-                    .on_click(cx.listener(move |view, _, _, cx| { view.tab = tab; cx.notify(); })));
-            }
-            body = body.child(div().flex().flex_col().gap_2().child(tabs).child(output.render(self.tab, window, cx)));
+        if method || node.readable() {
+            body = body.child(div().h(px(240.)).flex_shrink_0().flex().flex_col().gap_2()
+                .when_some(self.result.as_ref(), |slot, output| {
+                    let mut tabs = div().flex().flex_wrap().gap_1();
+                    for tab in value::Tab::ALL {
+                        tabs = tabs.child(Button::new(tab.label()).small().label(tab.label()).disabled(!output.available(tab))
+                            .map(|button| if self.tab == tab { button.primary() } else { button.ghost() })
+                            .on_click(cx.listener(move |view, _, _, cx| { view.tab = tab; cx.notify(); })));
+                    }
+                    slot.child(tabs).child(div().with_animation(("result-content", self.result_sequence), Animation::new(Duration::from_millis(120)),
+                        |content, progress| content.opacity(progress)).child(output.render(self.tab, window, cx)))
+                })
+                .when(self.result.is_none(), |slot| slot.child(div().flex_1().flex().items_center().justify_center()
+                    .text_sm().text_color(rgb(palette.muted)).child("结果将在这里显示"))));
         }
-        body.children(input)
+        body
     }
 }
 
