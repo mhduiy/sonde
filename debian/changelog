@@ -1,3 +1,10 @@
+sonde (0.2.6) unstable; urgency=medium
+
+  * Stabilize result layout and improve text and table previews.
+  * Group title bar controls and animate selection, result entry, and monitor layout.
+
+ -- zhangkun <zhangkun2@uniontech.com>  Fri, 04 Dec 2026 09:39:40 +0800
+
 sonde (0.2.5) unstable; urgency=medium
 
   * Allow a single local system bus operation to be retried through Polkit.
