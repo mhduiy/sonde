@@ -20,6 +20,8 @@ Package: sonde
 Architecture: any
 Depends: ${shlibs:Depends},
          ${misc:Depends},
+         ca-certificates,
+         curl,
          libfontconfig1,
          libvulkan1,
          libwayland-client0,

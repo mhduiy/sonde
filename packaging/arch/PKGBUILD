@@ -7,7 +7,7 @@ pkgdesc='Graphical D-Bus inspection and debugging tool'
 arch=('x86_64')
 url='https://github.com/mhduiy/sonde'
 license=('GPL-3.0-or-later')
-depends=('dbus' 'fontconfig' 'freetype2' 'glibc' 'hicolor-icon-theme' 'libgcc'
+depends=('curl' 'dbus' 'fontconfig' 'freetype2' 'glibc' 'hicolor-icon-theme' 'libgcc'
          'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland')
 makedepends=('rust>=1.100')
 optdepends=('openssh: remote D-Bus over SSH'

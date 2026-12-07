@@ -1,3 +1,10 @@
+sonde (0.2.11) unstable; urgency=medium
+
+  * Redesign the About dialog with the running version and a GitHub link.
+  * Add manual update checks and mark the menu when a new release is found.
+
+ -- zhangkun <zhangkun2@uniontech.com>  Mon, 07 Dec 2026 16:52:16 +0800
+
 sonde (0.2.10) unstable; urgency=medium
 
   * Publish an x86_64 Arch Linux package with desktop integration and Polkit support.

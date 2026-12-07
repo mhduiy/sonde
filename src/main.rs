@@ -1,3 +1,4 @@
+mod about;
 mod authorization;
 mod bus;
 mod busctl;

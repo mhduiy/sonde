@@ -14,13 +14,15 @@ use gpui_kit::{prelude::FluentBuilder, *};
 use serde_json::Value;
 use sondecore::remote::Endpoint;
 
-use crate::{Options, bus, busctl, feedback, remote::{RemoteForm, RemoteEvent}, detail::Detail, watch::{Watch, WatchEvent}};
+use crate::{Options, about::About, bus, busctl, feedback, remote::{RemoteForm, RemoteEvent}, detail::Detail, watch::{Watch, WatchEvent}};
 
 const SERVICE_ROW_HEIGHT: Pixels = px(25.);
+const UPDATE_RED: u32 = 0xe1495d;
 
 pub struct Sonde {
     endpoint: Endpoint,
     remote_form: Entity<RemoteForm>,
+    about: Entity<About>,
     connection_generation: u64,
     selection_generation: u64,
     theme: Option<gpui_kit::component::ThemeMode>,
@@ -63,6 +65,7 @@ impl Sonde {
         let watch_resize = None;
         let detail = cx.new(|cx| Detail::new(window, cx));
         let remote_form = cx.new(|cx| RemoteForm::new(window, cx));
+        let about = cx.new(|_| About::default());
         detail.update(cx, |detail, _| detail.output_options(options.force_tab.clone(), options.expand_json));
         let watch = cx.new(|cx| Watch::new(window, cx));
         watch.update(cx, |watch, cx| {
@@ -76,6 +79,7 @@ impl Sonde {
             }
         });
         let subscriptions = vec![
+            cx.observe(&about, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |view, window, cx| {
                 if view.theme.is_none() {
                     gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
@@ -138,6 +142,7 @@ impl Sonde {
         let mut view = Self {
             endpoint: Endpoint::local(&options.bus),
             remote_form,
+            about,
             connection_generation: 0,
             selection_generation: 0,
             theme: options.theme,
@@ -772,6 +777,8 @@ impl Sonde {
         let theme_offset = transition("theme-highlight", match self.theme {
             Some(ThemeMode::Light) => px(0.), Some(ThemeMode::Dark) => theme_width, None => theme_width * 2.,
         }, Transition::new(Duration::from_millis(150)), window, cx);
+        let about = self.about.clone();
+        let update_available = about.read(cx).has_update();
         TitleBar::new().h(px(49.)).pl_4().bg(rgb(palette.canvas)).border_color(rgb(palette.line))
             .child(div().flex().flex_1().min_w_0().h_full().items_center().gap_3().pr_2()
                 .child(img(crate::app_icon(cx).clone()).size(px(27.)).flex_shrink_0())
@@ -810,20 +817,28 @@ impl Sonde {
                     }),
                 ))
                 .child(div().ml_3().pl_3().flex_shrink_0().border_l_1().border_color(rgb(palette.line)).child(
-                    Button::new("app-menu").ghost().small().icon(gpui_kit::assets::IconName::Settings)
-                        .accessibility_label("设置").tooltip("设置、帮助与关于")
-                        .dropdown_menu(move |menu, _, _| {
+                    div().relative().child(Button::new("app-menu").ghost().small().icon(gpui_kit::assets::IconName::Settings)
+                        .accessibility_label(if update_available { "设置，有新版本" } else { "设置" })
+                        .tooltip(if update_available { "设置 · 有新版本" } else { "设置、帮助与关于" })
+                        .dropdown_menu(move |menu, _, cx| {
                             use gpui_kit::component::WindowExt as _;
 
+                            let about_item = if about.read(cx).has_update() {
+                                PopupMenuItem::element(|_, _| div().flex().items_center().gap_2()
+                                    .child("关于 Sonde").child(dot(UPDATE_RED)))
+                                    .accessibility_label("关于 Sonde，有新版本")
+                            } else {
+                                PopupMenuItem::new("关于 Sonde")
+                            };
+                            let about = about.clone();
                             menu.item(PopupMenuItem::new("帮助").on_click(|_, window, cx| window.open_dialog(cx, |dialog, _, _| {
                                 dialog.title("Sonde 帮助").child("选择服务，展开对象和接口。可以在右侧发送方法调用或读写属性；底部消息过滤支持 type、iface、member、path、sig、sender、dest、svc、prop 字段。")
                             })))
                             .separator()
-                            .item(PopupMenuItem::new("关于 Sonde").on_click(|_, window, cx| window.open_dialog(cx, |dialog, _, _| {
-                                dialog.title("Sonde").child("D-Bus 观察台 · 浏览、调用和监听 Linux D-Bus 服务")
-                            })))
+                            .item(about_item.on_click(move |_, window, cx| About::open(about.clone(), window, cx)))
                             .item(PopupMenuItem::new("退出").on_click(|_, window, _| window.remove_window()))
-                        }),
+                        }))
+                        .when(update_available, |trigger| trigger.child(dot(UPDATE_RED).absolute().top(px(2.)).right(px(3.)))),
                 )))
     }
 }
