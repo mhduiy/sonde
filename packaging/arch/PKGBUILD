@@ -1,0 +1,42 @@
+pkgname=sonde
+# This recipe builds the source checkout, not a separately downloaded release.
+_source="$startdir/../.."
+pkgver=$(awk -F '"' '$1 == "version = " { print $2; exit }' "$_source/Cargo.toml")
+pkgrel=1
+pkgdesc='Graphical D-Bus inspection and debugging tool'
+arch=('x86_64')
+url='https://github.com/mhduiy/sonde'
+license=('GPL-3.0-or-later')
+depends=('dbus' 'fontconfig' 'freetype2' 'glibc' 'hicolor-icon-theme' 'libgcc'
+         'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland')
+makedepends=('rust>=1.100')
+optdepends=('openssh: remote D-Bus over SSH'
+            'polkit: administrator authorization for local system bus operations'
+            'vulkan-driver: graphics driver for the GUI')
+# Rust's LLD cannot link GCC LTO objects from the bundled tree-sitter grammars.
+options=('!debug' '!lto')
+
+_cargo() {
+    CARGO_TARGET_DIR="$srcdir/target" cargo "$@" --manifest-path "$_source/Cargo.toml"
+}
+
+prepare() {
+    _cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+    _cargo build --release --frozen
+}
+
+check() {
+    _cargo test --release --frozen
+}
+
+package() {
+    cd "$_source"
+    install -Dm755 "$srcdir/target/release/sonde" "$pkgdir/usr/bin/sonde"
+    install -Dm644 data/sonde.desktop "$pkgdir/usr/share/applications/sonde.desktop"
+    install -Dm644 data/sonde.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/sonde.svg"
+    install -Dm644 data/org.github.mhduiy.sonde.policy "$pkgdir/usr/share/polkit-1/actions/org.github.mhduiy.sonde.policy"
+    install -Dm644 debian/sonde.1 "$pkgdir/usr/share/man/man1/sonde.1"
+}

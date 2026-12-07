@@ -33,7 +33,7 @@ jobs:
       - name: Install packaging tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates dbus dpkg-dev git
+          apt-get install -y --no-install-recommends build-essential ca-certificates dbus desktop-file-utils dpkg-dev git
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
@@ -52,9 +52,43 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  arch:
+    name: Arch Linux / x86_64
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install packaging tools
+        run: pacman -Syu --noconfirm --needed desktop-file-utils git
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build and test Arch package
+        run: |
+          useradd --create-home builder
+          printf '%s\n' 'builder ALL=(root) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/sonde-build
+          chmod 0440 /etc/sudoers.d/sonde-build
+          mkdir -p dist
+          chown -R builder:builder packaging/arch dist
+          runuser -u builder -- env PKGDEST="$PWD/dist" CARGO_BUILD_JOBS=2 \
+            makepkg --dir packaging/arch --syncdeps --noconfirm
+          pacman -U --noconfirm dist/sonde-*.pkg.tar.zst
+          desktop-file-validate /usr/share/applications/sonde.desktop
+          test -r /usr/share/icons/hicolor/scalable/apps/sonde.svg
+          timeout 30s runuser -u builder -- dbus-run-session -- sonde --dump-tree \
+            | grep -Fx 'focusId = /org/freedesktop/DBus'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: sonde-arch-x86_64
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: packages
+    needs: [packages, arch]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -74,11 +108,18 @@ jobs:
         working-directory: dist
         run: |
           version=${GITHUB_REF_NAME#v}
+          shopt -s nullglob
+          arch_packages=(sonde-"$version"-*-x86_64.pkg.tar.zst)
+          if (( ${#arch_packages[@]} != 1 )); then
+            printf 'Expected one Arch package for v%s, found %s\n' "$version" "${#arch_packages[@]}" >&2
+            exit 1
+          fi
           assets=(
             "sonde_${version}_amd64.deb"
             "sonde_${version}_arm64.deb"
             "sonde_${version}_linux_amd64.tar.gz"
             "sonde_${version}_linux_arm64.tar.gz"
+            "${arch_packages[0]}"
           )
           sha256sum "${assets[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS \

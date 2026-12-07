@@ -1,3 +1,10 @@
+sonde (0.2.10) unstable; urgency=medium
+
+  * Publish an x86_64 Arch Linux package with desktop integration and Polkit support.
+  * Add a desktop launcher, icon and installer to the amd64 and arm64 binary archives.
+
+ -- zhangkun <zhangkun2@uniontech.com>  Mon, 07 Dec 2026 11:27:33 +0800
+
 sonde (0.2.9) unstable; urgency=medium
 
   * Support interactive Polkit authorization for manual local system bus calls and full monitoring.

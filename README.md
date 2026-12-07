@@ -35,7 +35,8 @@ Linux 上的 D-Bus 调试工作台。通过 SSH 调试远端总线，或在本�
 | 文件 | 适用场景 |
 |---|---|
 | `sonde_<版本>_<架构>.deb` | Debian 系及其兼容发行版：通过 APT 安装，会注册桌面入口和图标 |
-| `sonde_<版本>_linux_<架构>.tar.gz` | 不安装到系统：解压后直接运行 `./sonde` |
+| `sonde-<版本>-<包修订>-x86_64.pkg.tar.zst` | Arch Linux x86_64：用 `sudo pacman -U ./sonde-*.pkg.tar.zst` 安装 |
+| `sonde_<版本>_linux_<架构>.tar.gz` | 解压后直接运行 `./sonde`，或用 `sudo ./install.sh` 安装桌面入口和图标 |
 | `SHA256SUMS` | 校验下载的安装包或压缩包 |
 
 安装示例（amd64）：
@@ -45,14 +46,14 @@ sudo apt install ./sonde_*_amd64.deb
 sonde
 ```
 
-发布包基于 Debian 12。图形界面需要 Wayland 或 X11 和可用的 Vulkan 驱动。免安装包仍需系统库，在 Debian 12 上可用以下命令安装：
+`.deb` 和 `.tar.gz` 基于 Debian 12。图形界面需要 Wayland 或 X11 和可用的 Vulkan 驱动。压缩包仍需系统库，在 Debian 12 上可用以下命令安装：
 
 ```bash
 sudo apt install libfontconfig1 libfreetype6 libvulkan1 libwayland-client0 \
   libwayland-cursor0 libxcb1 libxkbcommon0 libxkbcommon-x11-0
 ```
 
-解压后进入目录运行 `./sonde`。缺少中文字体时可安装 `fonts-noto-cjk`，Mesa 用户可用 `mesa-vulkan-drivers` 提供 Vulkan 驱动。
+解压后进入目录。直接运行 `./sonde` 不安装任何文件；`sudo ./install.sh` 安装到 `/usr/local`，不替换系统软件包。压缩包不注册 Polkit 策略；需要本机管理员授权时请安装发行版原生包和 `pkexec`。缺少中文字体时可安装 `fonts-noto-cjk`，Mesa 用户可用 `mesa-vulkan-drivers` 提供 Vulkan 驱动。
 
 将 `SHA256SUMS` 放在下载文件旁，运行 `sha256sum --ignore-missing --check SHA256SUMS` 校验。
 
@@ -111,6 +112,16 @@ sudo apt install build-essential pkg-config libfontconfig-dev libxcb1-dev \
 dpkg-buildpackage -b -us -uc  # 产物 sonde_<版本>_<架构>.deb 在仓库上一级目录
 ```
 
+### Arch Linux 打包
+
+在 Arch Linux x86_64 上，从当前源码检出构建：
+
+```bash
+sudo pacman -S --needed base-devel
+cd packaging/arch
+makepkg -si
+```
+
 ## 命令行
 
 | 参数 | 说明 |
@@ -134,8 +145,8 @@ sonde --call org.freedesktop.DBus.ListNames \
 
 ## GitHub 构建与发布
 
-- 向 `master` 提交或发起 PR 后，[Actions](https://github.com/mhduiy/sonde/actions/workflows/build.yml) 在 Debian 12 环境中分别构建并测试 `amd64`、`arm64`；每个构建的 Artifacts 都提供 `.deb` 和 `.tar.gz`。
-- 发布时同步更新 `Cargo.toml`、`Cargo.lock`、`debian/changelog` 和 `debian/sonde.1` 的应用版本，再给对应提交打 `v<版本>` 标签并推到远端。标签必须与包版本一致，两个架构构建都成功后才会发布四个文件和 `SHA256SUMS`。普通分支推送和 PR 不会发布。
+- 向 `master` 提交或发起 PR 后，[Actions](https://github.com/mhduiy/sonde/actions/workflows/build.yml) 构建 Debian 12 的 `amd64`、`arm64` 包及压缩包，以及 Arch Linux 的 `x86_64` 原生包。产物可在对应构建的 Artifacts 下载。
+- 发布时同步更新 `Cargo.toml`、`Cargo.lock`、`debian/changelog` 和 `debian/sonde.1` 的应用版本，再给对应提交打 `v<版本>` 标签并推到远端。所有构建通过后，工作流发布两份 `.deb`、两份 `.tar.gz`、一份 Arch 原生包和 `SHA256SUMS`。普通分支推送和 PR 不会发布。
 
 ## 许可证
 

@@ -30,7 +30,7 @@ pub fn applicable(endpoint: &Endpoint, error: &str) -> bool {
 
 fn pkexec(helper: &str) -> Result<Command, String> {
     if ![PKEXEC, EXECUTABLE, POLICY].iter().all(|path| std::path::Path::new(path).is_file()) {
-        return Err("未安装 Sonde 的系统授权组件。请安装带授权策略的 Sonde Debian 包和 pkexec。".into());
+        return Err("未安装 Sonde 的系统授权组件。请通过系统软件包安装 Sonde 的授权策略和 pkexec。".into());
     }
     let mut command = Command::new(PKEXEC);
     command.args(["--disable-internal-agent", EXECUTABLE, helper])
@@ -65,7 +65,7 @@ pub fn start_monitor(mut receive: impl FnMut(&[Value]) -> bool + Send + 'static)
     // An older installed policy would otherwise fall back to pkexec's generic action.
     let supported = Command::new("/usr/bin/pkaction").args(["--action-id", MONITOR_ACTION])
         .output().is_ok_and(|output| output.status.success());
-    if !supported { return Err("已安装的 Sonde 不支持本机授权监听，请更新 Debian 安装包。".into()); }
+    if !supported { return Err("已安装的 Sonde 不支持本机授权监听，请更新 Sonde 的系统安装包。".into()); }
     let mut child = command.spawn().map_err(|e| format!("无法打开系统授权：{e}"))?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
