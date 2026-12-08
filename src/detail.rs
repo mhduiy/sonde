@@ -1,7 +1,7 @@
 #[path = "value.rs"]
 mod value;
 
-use std::{collections::HashMap, time::Duration};
+use std::{cell::Cell, collections::HashMap, time::{Duration, Instant}};
 
 use gpui_kit::{*, prelude::FluentBuilder as _, component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, input::{Input, InputState}, menu::{DropdownMenu, PopupMenuItem}}};
 use serde_json::{Value, json};
@@ -233,6 +233,8 @@ impl Detail {
         let endpoint = self.endpoint.clone(); let dest = self.dest.clone();
         let remote = endpoint.remote.is_some();
         let generation = self.generation;
+        // Local authorized calls wait on the Polkit prompt, so their time is not the D-Bus round trip.
+        let timed = !authorized || bridge.is_some();
         self.error.clear();
         if authorized { self.status = if bridge.is_some() { "正在执行远端授权操作…" } else { "等待系统授权…" }.into(); }
         else if !matches!(operation, Operation::Read) || self.result.is_none() { self.status = "等待返回…".into(); }
@@ -241,17 +243,23 @@ impl Detail {
                 let inspector = if authorized { None }
                     else if user_requested { Some(Inspector::connect_for_user_call(&endpoint)?) }
                     else { Some(Inspector::connect(&endpoint)?) };
-                let call = |iface: &str, member: &str, sig: &str, args: &Value| match &inspector {
-                    Some(inspector) => inspector.call(&dest, &node.path, iface, member, sig, args),
-                    None if let Some(bridge) = &bridge => bridge.call(&dest, &node.path, iface, member, sig, args),
-                    None => crate::authorization::call(&dest, &node.path, iface, member, sig, args),
+                let elapsed = Cell::new(Duration::ZERO);
+                let call = |iface: &str, member: &str, sig: &str, args: &Value| {
+                    let started = Instant::now();
+                    let reply = match &inspector {
+                        Some(inspector) => inspector.call(&dest, &node.path, iface, member, sig, args),
+                        None if let Some(bridge) = &bridge => bridge.call(&dest, &node.path, iface, member, sig, args),
+                        None => crate::authorization::call(&dest, &node.path, iface, member, sig, args),
+                    };
+                    elapsed.set(started.elapsed());
+                    reply
                 };
                 let read = || -> Result<Vec<Value>, String> {
                     let mut reply = call(PROPERTIES, "Get", "ss", &json!([{"text":node.interface}, {"text":node.name}]))?;
                     reply.pointer_mut("/args/0/items/0/node").map(Value::take).filter(|value| !value.is_null())
                         .map(|value| vec![value]).ok_or_else(|| "返回体不含属性值".into())
                 };
-                match operation {
+                let outcome = match operation {
                     Operation::Read => read().map(|args| (Some(args), "读取成功", String::new())),
                     Operation::Write => {
                         call(PROPERTIES, "Set", "ssv", &json!([
@@ -275,7 +283,11 @@ impl Detail {
                         let args = reply["args"].as_array_mut().map(std::mem::take).unwrap_or_default();
                         Ok((Some(args), "调用成功", reply["note"].as_str().unwrap_or("").into()))
                     }
-                }
+                };
+                outcome.map(|(args, status, note)| {
+                    let status = if timed { format!("{status} · {:.1} ms", elapsed.get().as_secs_f64() * 1e3) } else { status.into() };
+                    (args, status, note)
+                })
             }).await;
             let _ = this.update(cx, |view, cx| {
                 if view.generation != generation { return; }
