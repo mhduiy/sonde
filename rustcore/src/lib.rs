@@ -22,6 +22,9 @@ fn now_us() -> u64 {
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
 }
+// One monitor message can carry megabytes; flush on bytes so a slow UI cannot build a huge queue.
+const MAX_BATCH_BYTES: usize = 256 * 1024;
+
 fn encode_message(m: &zbus::message::Message) -> J {
     let h = m.header();
     let ty = match h.message_type() {
@@ -61,6 +64,16 @@ fn notice(level: &str, text: &str) -> J {
         "signature": "",
         "args": [],
     })
+}
+
+/// Approximate memory an encoded message takes: payload bytes plus per-node overhead.
+fn encoded_size(value: &J) -> usize {
+    match value {
+        J::Null | J::Bool(_) | J::Number(_) => 16,
+        J::String(text) => text.len() + 32,
+        J::Array(items) => 32 + items.iter().map(encoded_size).sum::<usize>(),
+        J::Object(map) => 48 + map.iter().map(|(key, item)| key.len() + encoded_size(item)).sum::<usize>(),
+    }
 }
 
 fn list_services(c: &Connection) -> Result<BTreeMap<String, bool>, String> {
@@ -308,6 +321,7 @@ fn monitor_loop(conn: Result<Connection, String>, administrator: Option<&str>, m
     };
 
     let mut buf: Vec<J> = Vec::with_capacity(256);
+    let mut buf_bytes = 0usize;
     let mut stream = iter.into_inner();
     async_io::block_on(async {
         let mut tick = Timer::interval(Duration::from_millis(80));
@@ -317,8 +331,10 @@ fn monitor_loop(conn: Result<Connection, String>, administrator: Option<&str>, m
             }).await;
             match received {
                 Some(Some(Ok(message))) => {
-                    buf.push(encode_message(&message));
-                    if buf.len() < 256 {
+                    let encoded = encode_message(&message);
+                    buf_bytes += encoded_size(&encoded);
+                    buf.push(encoded);
+                    if buf.len() < 256 && buf_bytes < MAX_BATCH_BYTES {
                         continue;
                     }
                 }
@@ -332,6 +348,7 @@ fn monitor_loop(conn: Result<Connection, String>, administrator: Option<&str>, m
             }
             emit(&buf);
             buf.clear();
+            buf_bytes = 0;
         }
     });
     if !buf.is_empty() {

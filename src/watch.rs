@@ -8,6 +8,9 @@ use sondecore::remote::Endpoint;
 use crate::view::{Palette, dot, empty_message, pane_header, tag};
 
 const LIMIT: usize = 5000;
+// A single message can carry megabytes, so the count cap alone cannot bound memory.
+const BUDGET: usize = 32 << 20;
+const PENDING_LIMIT: usize = 20_000;
 
 pub enum WatchEvent { Jump(SharedString), Layout }
 impl EventEmitter<WatchEvent> for Watch {}
@@ -21,11 +24,13 @@ pub struct Watch {
     expanded: bool,
     paused: bool,
     pending: VecDeque<Arc<Row>>,
+    pending_bytes: usize,
     monitor: Option<RunningMonitor>,
     elevated: bool,
     remote_auth: Option<crate::remote_authorization::Authorization>,
     receive: Option<Task<()>>,
     rows: VecDeque<Arc<Row>>,
+    buffered: usize,
     visible: VecDeque<u64>,
     first: u64,
     total: u64,
@@ -56,8 +61,8 @@ impl Watch {
             _ => {}
         });
         Self { endpoint: Endpoint::local("session"), filter, terms: Vec::new(), query: String::new(), resolve: None,
-            expanded: false, paused: false, pending: VecDeque::new(), monitor: None, receive: None, rows: VecDeque::new(),
-            visible: VecDeque::new(), first: 0, total: 0, scroll: UniformListScrollHandle::new(),
+            expanded: false, paused: false, pending: VecDeque::new(), pending_bytes: 0, monitor: None, receive: None, rows: VecDeque::new(),
+            buffered: 0, visible: VecDeque::new(), first: 0, total: 0, scroll: UniformListScrollHandle::new(),
             elevated: false, remote_auth: None,
             status: "未监听".into(), generation: 0, layout_sequence: 0, _filter: subscription }
     }
@@ -251,7 +256,7 @@ impl Watch {
         if self.monitor.is_some() { return; }
         self.expand(true, cx);
         self.paused = false;
-        let (sender, receiver) = async_channel::bounded(8);
+        let (sender, receiver) = async_channel::bounded(2);
         let generation = self.generation;
         let elevated = !matches!(source, MonitorSource::Ordinary);
         let receive = move |batch: &[Value]| {
@@ -308,7 +313,10 @@ impl Watch {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.rows.clear(); self.visible.clear(); self.pending.clear(); self.first = 0; self.total = 0;
+        self.rows.clear(); self.visible.clear(); self.pending.clear();
+        self.rows.shrink_to_fit(); self.visible.shrink_to_fit(); self.pending.shrink_to_fit();
+        self.pending_bytes = 0; self.buffered = 0; self.first = 0; self.total = 0;
+        release_free_memory();
         cx.notify();
     }
 
@@ -320,8 +328,12 @@ impl Watch {
                 Ok(row) => {
                     self.total += 1;
                     if self.paused {
-                        if self.pending.len() == 20_000 { self.pending.pop_front(); }
+                        self.pending_bytes += row.bytes;
                         self.pending.push_back(row);
+                        while self.pending.len() > 1 && (self.pending.len() > PENDING_LIMIT || self.pending_bytes > BUDGET) {
+                            let Some(old) = self.pending.pop_front() else { break };
+                            self.pending_bytes -= old.bytes;
+                        }
                     } else { self.insert(row); }
                 }
             }
@@ -334,17 +346,22 @@ impl Watch {
         self.paused = false;
         let follow = self.scroll.is_scrolled_to_end() != Some(false);
         while let Some(row) = self.pending.pop_front() { self.insert(row); }
+        self.pending_bytes = 0;
+        self.pending.shrink_to_fit();
         if follow && !self.visible.is_empty() { self.scroll.scroll_to_bottom(); }
     }
 
     fn insert(&mut self, row: Arc<Row>) {
-        if self.rows.len() == LIMIT {
-            self.rows.pop_front();
+        self.buffered += row.bytes;
+        if matches_terms(&row, &self.terms) { self.visible.push_back(self.first + self.rows.len() as u64); }
+        self.rows.push_back(row);
+        // Always keep the newest message, even when it alone is over budget.
+        while self.rows.len() > 1 && (self.rows.len() > LIMIT || self.buffered > BUDGET) {
+            let Some(old) = self.rows.pop_front() else { break };
+            self.buffered -= old.bytes;
             if self.visible.front() == Some(&self.first) { self.visible.pop_front(); }
             self.first += 1;
         }
-        if matches_terms(&row, &self.terms) { self.visible.push_back(self.first + self.rows.len() as u64); }
-        self.rows.push_back(row);
     }
 
     fn show_message(row: Arc<Row>, view: WeakEntity<Watch>, window: &mut Window, cx: &mut App) {
@@ -503,10 +520,12 @@ struct Row {
     summary: String,
     path: SharedString,
     haystack: String,
+    bytes: usize,
 }
 
 impl Row {
     fn new(raw: &Value) -> Self {
+        let bytes = value_size(raw);
         let secs = raw["timestamp_us"].as_u64().unwrap_or_default() / 1_000_000;
         let mut summary = String::new();
         if field(raw, "member") == "PropertiesChanged" {
@@ -543,7 +562,17 @@ impl Row {
         Self { raw: raw.clone(), time: format!("{:02}:{:02}:{:02}", secs / 3600 % 24, secs / 60 % 60, secs % 60).into(),
             kind: field(raw, "type").to_owned().into(), sender: raw["sender"].as_str().unwrap_or("—").to_owned().into(),
             destination: raw["destination"].as_str().unwrap_or("广播").to_owned().into(), member: member.into(),
-            path: raw["path"].as_str().unwrap_or("—").to_owned().into(), summary: summary.to_lowercase(), haystack }
+            path: raw["path"].as_str().unwrap_or("—").to_owned().into(), summary: summary.to_lowercase(), haystack, bytes }
+    }
+}
+
+/// A cheap estimate of what `raw` costs once stored: payload bytes plus per-node overhead.
+fn value_size(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+        Value::String(text) => text.len() + 32,
+        Value::Array(items) => 32 + items.iter().map(value_size).sum::<usize>(),
+        Value::Object(map) => 48 + map.iter().map(|(key, item)| key.len() + value_size(item)).sum::<usize>(),
     }
 }
 
@@ -583,6 +612,19 @@ fn matches_terms(row: &Row, terms: &[Term]) -> bool {
 }
 
 fn field<'a>(row: &'a Value, name: &str) -> &'a str { row[name].as_str().unwrap_or("") }
+/// glibc keeps freed heap mapped; hand the idle pages back after a buffer is emptied.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn release_free_memory() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: malloc_trim only releases pages that are already free.
+    unsafe { malloc_trim(0); }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn release_free_memory() {}
+
 fn traffic() -> Div { div().w_full().flex().items_center().gap_2().px_3() }
 fn cell(i: usize) -> Div {
     let cell = div().min_w_0().truncate();
@@ -655,5 +697,40 @@ mod tests {
             window.click(("remove-filter", start), cx);
         }).unwrap();
         cx.update(|cx| assert_eq!(watch.read(cx).visible.iter().copied().collect::<Vec<_>>(), [0, 1]));
+    }
+
+    #[gpui_kit::test]
+    fn large_messages_are_evicted_to_keep_memory_bounded(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext, WindowOptions, open_window};
+
+        cx.update(gpui_kit::init);
+        let (_, watch) = cx.update(|cx| open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| super::Watch::new(window, cx))
+        })).unwrap();
+        let payload = "x".repeat(200_000);
+        cx.update(|cx| watch.update(cx, |watch, _| {
+            for index in 0..200 {
+                let message = json!({"type":"signal", "sender":":1.1", "member":format!("Message{index}"),
+                    "args":[{"kind":"str","text":payload.clone()}]});
+                watch.insert(super::Arc::new(Row::new(&message)));
+            }
+        }));
+        cx.update(|cx| {
+            let watch = watch.read(cx);
+            assert!(watch.rows.len() < 200, "kept {} rows", watch.rows.len());
+            assert!(watch.buffered <= super::BUDGET + 200_000, "kept {} bytes", watch.buffered);
+            assert_eq!(watch.visible.len(), watch.rows.len());
+            assert_eq!(watch.visible.front().copied(), Some(watch.first));
+            assert_eq!(watch.visible.back().copied(), Some(watch.first + watch.rows.len() as u64 - 1));
+        });
+        cx.update(|cx| watch.update(cx, |watch, cx| watch.clear(cx)));
+        cx.update(|cx| {
+            let watch = watch.read(cx);
+            assert!(watch.rows.is_empty() && watch.visible.is_empty() && watch.pending.is_empty());
+            assert_eq!(watch.buffered, 0);
+            assert_eq!(watch.pending_bytes, 0);
+            assert_eq!(watch.rows.capacity(), 0, "cleared buffers must not keep their storage");
+            assert_eq!(watch.visible.capacity(), 0, "cleared buffers must not keep their storage");
+        });
     }
 }
