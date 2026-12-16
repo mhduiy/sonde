@@ -1,3 +1,10 @@
+sonde (0.2.14) unstable; urgency=medium
+
+  * Keep the subtree of a matched path or interface visible in the filtered object tree.
+  * Combine whitespace-separated filter terms against a node and its ancestor path and interface.
+
+ -- zhangkun <zhangkun2@uniontech.com>  Wed, 16 Dec 2026 11:24:07 +0800
+
 sonde (0.2.13) unstable; urgency=medium
 
   * Cap the message buffers by bytes so large D-Bus traffic cannot exhaust memory.

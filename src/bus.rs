@@ -155,13 +155,23 @@ impl Object {
     }
 
     fn tree_item(&self, query: &str, compact: bool, expanded: Option<bool>) -> Option<TreeItem> {
+        self.tree_item_in(query, compact, expanded, "")
+    }
+
+    fn tree_item_in(&self, query: &str, compact: bool, expanded: Option<bool>, ancestors: &str) -> Option<TreeItem> {
         if compact && self.node.interface.starts_with("org.freedesktop.DBus.") {
             return None;
         }
-        let matches = query.is_empty() || self.node.name.to_ascii_lowercase().contains(query)
-            || self.node.signature.to_ascii_lowercase().contains(query);
+        let name = self.node.name.to_ascii_lowercase();
+        let signature = self.node.signature.to_ascii_lowercase();
+        let context = if ancestors.is_empty() { format!("{name} {signature}") }
+            else { format!("{ancestors} {name} {signature}") };
+        // Every whitespace-separated term must appear somewhere on the path to this node.
+        let matches = query.is_empty() || query.split_whitespace().all(|term| context.contains(term));
+        // A matched node keeps its whole subtree, so a matching path or interface can actually be opened.
+        let child_query = if matches { "" } else { query };
         let children: Vec<_> = self.children.iter().filter(|child| child.node.kind != "path")
-            .filter_map(|child| child.tree_item(query, compact, expanded)).collect();
+            .filter_map(|child| child.tree_item_in(child_query, compact, expanded, &context)).collect();
         if !matches && children.is_empty() {
             return None;
         }
@@ -319,6 +329,10 @@ mod tests {
         assert_eq!(filtered[0].children[0].children[0].id.as_str(), "/|org.example.Mixed|method|Zulu");
         let expanded = root.trees("", true, Some(true));
         assert!(expanded[0].is_expanded() && expanded[0].children[0].is_expanded());
+        let by_property = root.trees("alpha", true, None);
+        let interface = &by_property[0].children[0];
+        assert_eq!(interface.children.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["/|org.example.Mixed|property|Alpha"], "searching a property keeps only that property");
     }
 
     #[test]
@@ -356,6 +370,54 @@ mod tests {
 
         let by_path = root.trees("/vendor/feature", true, None);
         assert_eq!(by_path[0].id.as_str(), "/vendor/feature");
+        assert!(by_path[0].is_expanded(), "a matching path opens to show its subtree");
+        let interface = &by_path[0].children[0];
+        assert_eq!(interface.id.as_str(), "/vendor/feature|org.example.Actions");
+        assert!(!interface.is_expanded(), "unmatched descendants stay collapsed but expandable");
+        assert_eq!(interface.children[0].id.as_str(), "/vendor/feature|org.example.Actions|method|Apply");
+        let by_interface = root.trees("org.example.actions", true, None);
+        assert_eq!(by_interface.len(), 2, "each matching interface keeps its members");
+        assert!(by_interface.iter().all(|tree| tree.children[0].children.len() == 1));
         assert!(root.trees("not-present", true, None).is_empty());
+    }
+
+    #[test]
+    fn combined_terms_pick_a_member_under_one_path() {
+        let app = |path: &str| {
+            let interface = "org.example.App";
+            let mut object = path_node(path);
+            object.children.push(Object {
+                id: format!("{path}|{interface}").into(),
+                node: Node { path: path.into(), kind: "interface".into(), name: interface.into(), interface: interface.into(), ..Node::default() },
+                children: vec![
+                    Object {
+                        id: format!("{path}|{interface}|property|Execs").into(),
+                        node: Node { path: path.into(), kind: "property".into(), name: "Execs".into(), interface: interface.into(), ..Node::default() },
+                        children: Vec::new(),
+                    },
+                    Object {
+                        id: format!("{path}|{interface}|property|Name").into(),
+                        node: Node { path: path.into(), kind: "property".into(), name: "Name".into(), interface: interface.into(), ..Node::default() },
+                        children: Vec::new(),
+                    },
+                ],
+            });
+            object
+        };
+        let mut root = path_node("/");
+        for path in ["/apps/editor", "/apps/player"] {
+            insert_path(&mut root, app(path));
+        }
+        sort_tree(&mut root);
+
+        let everywhere = root.trees("exec", true, None);
+        assert_eq!(everywhere.iter().map(|tree| tree.id.as_str()).collect::<Vec<_>>(), ["/apps/editor", "/apps/player"]);
+
+        let scoped = root.trees("editor exec", true, None);
+        assert_eq!(scoped.iter().map(|tree| tree.id.as_str()).collect::<Vec<_>>(), ["/apps/editor"]);
+        let interface = &scoped[0].children[0];
+        assert_eq!(interface.children.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["/apps/editor|org.example.App|property|Execs"]);
+        assert!(scoped[0].is_expanded() && interface.is_expanded());
     }
 }

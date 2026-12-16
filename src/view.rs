@@ -59,7 +59,7 @@ impl Sonde {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, options: Options) -> Self {
         feedback::style(cx);
         let service_filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤服务"));
-        let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤对象树"));
+        let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤：空格组合多词"));
         let tree = cx.new(|cx| TreeState::new(cx));
         let main_layout = cx.new(|_| gpui_kit::component::resizable::ResizableState::default());
         let watch_resize = None;
