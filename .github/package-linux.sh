@@ -22,6 +22,8 @@ install -m 644 "$work/package/usr/share/applications/sonde.desktop" "$work/$bund
 install -m 644 "$work/package/usr/share/icons/hicolor/scalable/apps/sonde.svg" "$work/$bundle/sonde.svg"
 install -m 755 packaging/install.sh "$work/$bundle/install.sh"
 install -m 644 LICENSE "$work/$bundle/LICENSE"
+install -m 644 vendor/gpui-pre-wgpu/LICENSE-APACHE "$work/$bundle/LICENSE-APACHE"
+
 install -m 644 "$work/package/usr/share/doc/sonde/copyright" "$work/$bundle/COPYRIGHT"
 install -m 644 "$work/package/usr/share/man/man1/sonde.1.gz" "$work/$bundle/sonde.1.gz"
 
@@ -29,6 +31,7 @@ DESTDIR="$work/root" "$work/$bundle/install.sh"
 prefix="$work/root/usr/local"
 desktop-file-validate "$prefix/share/applications/sonde.desktop"
 test -r "$prefix/share/icons/hicolor/scalable/apps/sonde.svg"
+cmp vendor/gpui-pre-wgpu/LICENSE-APACHE "$prefix/share/doc/sonde/LICENSE-APACHE"
 test "$("$prefix/bin/sonde" --version)" = "Sonde $version"
 timeout 30s dbus-run-session -- "$prefix/bin/sonde" --dump-tree > "$work/tree.txt"
 grep -Fx 'focusId = /org/freedesktop/DBus' "$work/tree.txt"

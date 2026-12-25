@@ -3239,8 +3239,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-wgpu"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84c135df80a9c3d2b359653561b47c2ff07658bfab0f87ca68ef2ee3ce44b696"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -6839,7 +6837,7 @@ dependencies = [
 
 [[package]]
 name = "sonde"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "async-channel",
  "gpui-kit",

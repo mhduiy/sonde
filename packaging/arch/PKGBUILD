@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc='Graphical D-Bus inspection and debugging tool'
 arch=('x86_64')
 url='https://github.com/mhduiy/sonde'
-license=('GPL-3.0-or-later')
+license=('GPL-3.0-or-later' 'Apache-2.0')
 depends=('curl' 'dbus' 'fontconfig' 'freetype2' 'glibc' 'hicolor-icon-theme' 'libgcc'
          'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland')
 makedepends=('rust>=1.100')
@@ -39,4 +39,6 @@ package() {
     install -Dm644 data/sonde.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/sonde.svg"
     install -Dm644 data/org.github.mhduiy.sonde.policy "$pkgdir/usr/share/polkit-1/actions/org.github.mhduiy.sonde.policy"
     install -Dm644 debian/sonde.1 "$pkgdir/usr/share/man/man1/sonde.1"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 vendor/gpui-pre-wgpu/LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
 }

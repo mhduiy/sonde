@@ -127,6 +127,28 @@ fn cli_call(options: &Options, method: &str) -> Result<Value, String> {
     Inspector::connect_for_user_call(&Endpoint::local(&options.bus))?.call(&options.call_dest, &options.call_path, iface, member, &options.call_sig, &args)
 }
 
+fn open_sonde(cx: &mut App, options: Options, window_options: WindowOptions)
+    -> Result<(AnyWindowHandle, Entity<view::Sonde>), String>
+{
+    // Open the native surface while fonts load, then initialize Kit before constructing its Root.
+    let mut content = None;
+    let window = cx.open_window(window_options, |window, cx| {
+        init(cx);
+        feedback::init(cx);
+        if let Some(theme) = options.theme { Theme::change(theme, Some(window), cx); }
+        if options.gpu_info {
+            match window.gpu_specs() {
+                Some(gpu) => eprintln!("GPU: {}; driver: {}; software: {}", gpu.device_name, gpu.driver_name, gpu.is_software_emulated),
+                None => eprintln!("GPU: renderer did not report an adapter"),
+            }
+        }
+        let view = cx.new(|cx| view::Sonde::new(window, cx, options));
+        content = Some(view.clone());
+        cx.new(|cx| base::Root::new(view, window, cx))
+    }).map_err(|error| error.to_string())?;
+    Ok((window.into(), content.expect("window builder did not run")))
+}
+
 fn screenshot(options: Options, path: &str) -> Result<(), String> {
     use gpui_kit::test::TestWindowExt;
     use std::{sync::Arc, time::{Duration, Instant}};
@@ -135,17 +157,11 @@ fn screenshot(options: Options, path: &str) -> Result<(), String> {
         platform::current_platform(true).text_system(), Arc::new(assets::Assets), platform::current_headless_renderer,
     );
     let delay = Duration::from_millis(options.screenshot_delay);
-    let window = app.update(|cx| {
-        init(cx);
-        feedback::init(cx);
-        open_window(WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(options.size.0), px(options.size.1)) })),
-            focus: false, show: false, ..TitleBar::window_options()
-        }, cx, |window, cx| {
-            if let Some(theme) = options.theme { Theme::change(theme, Some(window), cx); }
-            cx.new(|cx| view::Sonde::new(window, cx, options))
-        })
-    }).map_err(|e| e.to_string())?.0;
+    let bounds = Bounds { origin: Default::default(), size: size(px(options.size.0), px(options.size.1)) };
+    let window = app.update(|cx| open_sonde(cx, options, WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        focus: false, show: false, ..TitleBar::window_options()
+    }))?.0;
     let start = Instant::now();
     let mut elapsed = Duration::ZERO;
     loop {
@@ -187,11 +203,9 @@ fn run() -> Result<(), String> {
     }
     if let Some(path) = options.screenshot.clone() { return screenshot(options, &path); }
     application().with_assets(assets::Assets).run(move |cx| {
-        init(cx);
-        feedback::init(cx);
         cx.set_app_identity("sonde", "Sonde");
         let bounds = Bounds::centered(None, size(px(options.size.0), px(options.size.1)), cx);
-        open_window(
+        open_sonde(cx, options,
             WindowOptions {
                 titlebar: Some(TitlebarOptions { title: Some("Sonde".into()), ..TitleBar::title_bar_options() }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -201,17 +215,6 @@ fn run() -> Result<(), String> {
                 #[cfg(target_os = "linux")]
                 icon: (cx.compositor_name() == "X11").then(|| x11_icon(cx)),
                 ..TitleBar::window_options()
-            },
-            cx,
-            |window, cx| {
-                if let Some(theme) = options.theme { Theme::change(theme, Some(window), cx); }
-                if options.gpu_info {
-                    match window.gpu_specs() {
-                        Some(gpu) => eprintln!("GPU: {}; driver: {}; software: {}", gpu.device_name, gpu.driver_name, gpu.is_software_emulated),
-                        None => eprintln!("GPU: renderer did not report an adapter"),
-                    }
-                }
-                cx.new(|cx| view::Sonde::new(window, cx, options))
             },
         ).expect("无法打开 Sonde 窗口");
     });

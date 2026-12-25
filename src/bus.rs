@@ -140,42 +140,43 @@ impl Object {
 
     pub fn trees(&self, query: &str, compact: bool, expanded: Option<bool>) -> Vec<TreeItem> {
         let mut items = Vec::new();
-        self.collect_paths(query, compact, expanded, &mut items);
+        let terms: Vec<_> = query.split_whitespace().collect();
+        self.collect_paths(&terms, compact, expanded, &mut String::new(), &mut items);
         items.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         items
     }
 
-    fn collect_paths(&self, query: &str, compact: bool, expanded: Option<bool>, items: &mut Vec<TreeItem>) {
-        if let Some(item) = self.tree_item(query, compact, expanded) {
+    fn collect_paths(&self, terms: &[&str], compact: bool, expanded: Option<bool>, context: &mut String, items: &mut Vec<TreeItem>) {
+        if let Some(item) = self.tree_item(terms, compact, expanded, context) {
             items.push(item);
         }
         for path in self.children.iter().filter(|child| child.node.kind == "path") {
-            path.collect_paths(query, compact, expanded, items);
+            path.collect_paths(terms, compact, expanded, context, items);
         }
     }
 
-    fn tree_item(&self, query: &str, compact: bool, expanded: Option<bool>) -> Option<TreeItem> {
-        self.tree_item_in(query, compact, expanded, "")
-    }
-
-    fn tree_item_in(&self, query: &str, compact: bool, expanded: Option<bool>, ancestors: &str) -> Option<TreeItem> {
+    fn tree_item(&self, terms: &[&str], compact: bool, expanded: Option<bool>, context: &mut String) -> Option<TreeItem> {
         if compact && self.node.interface.starts_with("org.freedesktop.DBus.") {
             return None;
         }
-        let name = self.node.name.to_ascii_lowercase();
-        let signature = self.node.signature.to_ascii_lowercase();
-        let context = if ancestors.is_empty() { format!("{name} {signature}") }
-            else { format!("{ancestors} {name} {signature}") };
-        // Every whitespace-separated term must appear somewhere on the path to this node.
-        let matches = query.is_empty() || query.split_whitespace().all(|term| context.contains(term));
-        // A matched node keeps its whole subtree, so a matching path or interface can actually be opened.
-        let child_query = if matches { "" } else { query };
+        let prefix = context.len();
+        if !terms.is_empty() {
+            context.push(' ');
+            context.push_str(&self.node.name);
+            context.push(' ');
+            context.push_str(&self.node.signature);
+            context[prefix..].make_ascii_lowercase();
+        }
+        // Once a path or interface matches, retain the entire subtree without searching it again.
+        let matches = terms.iter().all(|term| context.contains(*term));
+        let child_terms = if matches { &[][..] } else { terms };
         let children: Vec<_> = self.children.iter().filter(|child| child.node.kind != "path")
-            .filter_map(|child| child.tree_item_in(child_query, compact, expanded, &context)).collect();
+            .filter_map(|child| child.tree_item(child_terms, compact, expanded, context)).collect();
+        context.truncate(prefix);
         if !matches && children.is_empty() {
             return None;
         }
-        let open = expanded.unwrap_or(!query.is_empty());
+        let open = expanded.unwrap_or(!terms.is_empty());
         let sig = self.node.signature_label();
         let sig = if self.node.kind == "property" {
             format!("{sig} [{}]", self.node.access_label())
@@ -419,5 +420,7 @@ mod tests {
         assert_eq!(interface.children.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
             ["/apps/editor|org.example.App|property|Execs"]);
         assert!(scoped[0].is_expanded() && interface.is_expanded());
+        assert!(root.trees("exec name", true, None).is_empty(), "sibling properties cannot satisfy each other's terms");
+        assert!(root.trees("editor player", true, None).is_empty(), "paths must not share search context");
     }
 }
